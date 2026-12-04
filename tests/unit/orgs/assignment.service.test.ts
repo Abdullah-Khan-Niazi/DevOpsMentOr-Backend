@@ -247,6 +247,12 @@ describe('AssignmentService (chaos sprint)', () => {
       expect(rows[0].state).toBe('due_soon');
     });
 
+    it('scopes to one class when classId is given', async () => {
+      const own = await service.listForStudent(7, 10);
+      expect(own.every((row) => row.classId === 10)).toBe(true);
+      expect(await service.listForStudent(7, 999)).toEqual([]);
+    });
+
     it('does not swallow repository errors', async () => {
       deps.assignments.listStudentAssignments.mockRejectedValueOnce(new Error('db down'));
       await expect(service.listForStudent(7)).rejects.toThrow('db down');

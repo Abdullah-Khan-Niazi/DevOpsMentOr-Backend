@@ -322,8 +322,9 @@ export class AssignmentService {
     });
   }
 
-  async listForStudent(userId: number): Promise<StudentAssignmentDto[]> {
-    const rows = await this.deps.assignments.listStudentAssignments(userId);
+  async listForStudent(userId: number, classId?: number): Promise<StudentAssignmentDto[]> {
+    const allRows = await this.deps.assignments.listStudentAssignments(userId);
+    const rows = classId === undefined ? allRows : allRows.filter((row) => row.classId === classId);
     const progressMap = await this.deps.assignments.getCourseProgressMap(
       userId,
       [...new Set(rows.map((row) => row.courseId))],
