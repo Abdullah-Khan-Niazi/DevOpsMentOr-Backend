@@ -5,6 +5,7 @@ import { authenticate, authorizePermissions, optionalAuthenticate, rateLimit, re
 import { asyncHandler } from '../../../shared/utils';
 import { adminInviteController } from '../controllers/admin-invite.controller';
 import { apiTokenController } from '../controllers/api-token.controller';
+import { oauthController } from '../controllers/oauth.controller';
 import { authController } from '../controllers/auth.controller';
 import {
   acceptAdminInviteSchema,
@@ -17,8 +18,8 @@ import {
   logoutAllSchema,
   logoutSchema,
   oAuthCompleteSchema,
-  oAuthLoginSchema,
-  oAuthSignupSchema,
+  oAuthProviderParamSchema,
+  oAuthTicketParamSchema,
   refreshTokenSchema,
   registerSchema,
   resendVerificationSchema,
@@ -138,17 +139,11 @@ authRoutes.get(
 );
 
 // ─── OAuth: Google and GitHub only ─────────────────────────────────────────
-authRoutes.post(
-  '/oauth/login',
-  validateRequest(oAuthLoginSchema, 'body'),
-  asyncHandler((req, res) => authController.oauthLogin(req, res)),
-);
+authRoutes.get('/oauth/pending/:ticket', authLimiter, validateRequest(oAuthTicketParamSchema, 'params'), asyncHandler((req, res) => oauthController.pending(req, res)));
 
-authRoutes.post(
-  '/oauth/signup',
-  validateRequest(oAuthSignupSchema, 'body'),
-  asyncHandler((req, res) => authController.oauthSignup(req, res)),
-);
+authRoutes.get('/oauth/:provider/start', authLimiter, validateRequest(oAuthProviderParamSchema, 'params'), asyncHandler((req, res) => oauthController.start(req, res)));
+
+authRoutes.get('/oauth/:provider/callback', authLimiter, asyncHandler((req, res) => oauthController.callback(req, res)));
 
 authRoutes.post(
   '/oauth/complete',

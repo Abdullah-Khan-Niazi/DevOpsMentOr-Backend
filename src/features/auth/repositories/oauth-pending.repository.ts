@@ -10,6 +10,9 @@ export interface PendingOAuth {
   name: string;
   provider: OAuthProvider;
   providerId: string;
+  avatarUrl?: string | null;
+  /** Relative path to land on once onboarding finishes. */
+  redirect?: string;
   ipAddress?: string | null;
   userAgent?: string | null;
 }
@@ -34,6 +37,21 @@ export async function createPendingOAuth(profile: PendingOAuth): Promise<string>
  */
 export async function consumePendingOAuth(token: string): Promise<PendingOAuth | null> {
   const raw = await redisClient.getdel(`${PENDING_PREFIX}${token}`);
+
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(raw) as PendingOAuth;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the pending profile without consuming it (completion form prefill). */
+export async function peekPendingOAuth(token: string): Promise<PendingOAuth | null> {
+  const raw = await redisClient.get(`${PENDING_PREFIX}${token}`);
 
   if (!raw) {
     return null;

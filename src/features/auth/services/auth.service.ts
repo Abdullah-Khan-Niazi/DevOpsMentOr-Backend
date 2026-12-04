@@ -33,9 +33,9 @@ import type {
   MeResponseDto,
   MessageResponseDto,
   OAuthCompleteDto,
-  OAuthLoginDto,
-  OAuthLoginResultDto,
-  OAuthSignupDto,
+  OAuthCallbackResultDto,
+  OAuthPendingProfileDto,
+  OAuthUserInfo,
   RegisterDto,
   ResetPasswordDto,
   ResendVerificationDto,
@@ -61,8 +61,8 @@ import { otpRepository } from '../repositories/otp.repository';
 import type { ILoginHistoryRepository } from '../repositories/login-history.repository';
 import { loginHistoryRepository } from '../repositories/login-history.repository';
 
-import { oauthService } from './oauth.service';
-import { createPendingOAuth, consumePendingOAuth } from '../repositories/oauth-pending.repository';
+import { OAuthFlowError } from './oauth.service';
+import { createPendingOAuth, consumePendingOAuth, peekPendingOAuth } from '../repositories/oauth-pending.repository';
 import { orgService } from '../../orgs/services/org.service';
 import { classService } from '../../orgs/services/class.service';
 import { invitationRepository } from '../../orgs/repositories/invitation.repository';
@@ -824,102 +824,96 @@ export class AuthService {
     }));
   }
 
-  async oauthLogin(
-    input: OAuthLoginDto,
+  /**
+   * Resolves a verified provider identity after the server-side callback.
+   * Existing account (matched by provider id, then verified email) gets a
+   * session; otherwise the profile is parked behind a single-use ticket.
+   */
+  async oauthCallback(
+    oauthUser: OAuthUserInfo,
+    context: { redirect: string },
     meta?: { ipAddress?: string; userAgent?: string },
-  ): Promise<OAuthLoginResultDto> {
-    const oauthUser = await oauthService.getUserInfo(
-      input.provider,
-      input.code,
-      input.redirectUri,
-      input.codeVerifier,
-    );
-    const normalizedEmail = oauthUser.email.trim().toLowerCase();
+  ): Promise<OAuthCallbackResultDto> {
+    if (!oauthUser.emailVerified) {
+      throw new OAuthFlowError('email_unverified');
+    }
 
-    const existingUser = await this.usersRepo.findByEmail(normalizedEmail);
+    const normalizedEmail = oauthUser.email.trim().toLowerCase();
+    const idColumn = oauthUser.provider === 'google' ? users.googleId : users.githubId;
+    const idKey = oauthUser.provider === 'google' ? 'googleId' : 'githubId';
+
+    const byProviderId = await db.query.users.findFirst({ where: eq(idColumn, oauthUser.providerId) });
+    let existingUser = byProviderId ? await this.usersRepo.findById(byProviderId.userId) : null;
+    let needsLink = false;
+
+    if (!existingUser) {
+      existingUser = await this.usersRepo.findByEmail(normalizedEmail);
+      if (existingUser) {
+        const linkedId = (existingUser as unknown as Record<string, string | null | undefined>)[idKey];
+        if (linkedId && linkedId !== oauthUser.providerId) {
+          throw new OAuthFlowError('account_conflict');
+        }
+        needsLink = true;
+      }
+    }
 
     if (existingUser) {
-      if (!existingUser.isVerified) {
-        await db
-          .update(users)
-          .set({ isVerified: true, updatedAt: new Date() })
-          .where(eq(users.userId, existingUser.userId));
-        existingUser.isVerified = true;
-      }
-
       const accountStatus = getUserStatus(existingUser);
-
       if (accountStatus !== UserStatus.ACTIVE) {
         await this.recordLoginFailure(
           existingUser.userId,
           `Account ${accountStatus.toLowerCase()}`,
-          input.provider,
+          oauthUser.provider,
           meta,
         );
-        throw new ForbiddenError(
-          accountStatus === UserStatus.SUSPENDED ? 'ACCOUNT_BANNED' : 'ACCOUNT_INACTIVE',
-        );
+        throw new OAuthFlowError('account_conflict');
       }
 
-      const tokens = await this.createSession(existingUser, input.provider, meta, true);
+      const patch: Record<string, unknown> = {};
+      if (needsLink) patch[idKey] = oauthUser.providerId;
+      if (!existingUser.isVerified) {
+        patch.isVerified = true;
+        existingUser.isVerified = true;
+      }
+      if (Object.keys(patch).length > 0) {
+        await db
+          .update(users)
+          .set({ ...patch, updatedAt: new Date() })
+          .where(eq(users.userId, existingUser.userId));
+      }
 
-      return {
-        user: this.userSvc.toResponse(existingUser),
-        tokens,
-      };
+      const tokens = await this.createSession(existingUser, oauthUser.provider, meta, true);
+      return { kind: 'session', auth: { user: this.userSvc.toResponse(existingUser), tokens } };
     }
 
-    // New identity: hand back a single-use pending token and let the wizard
-    // collect the account type before we mint the local account.
-    const pendingToken = await createPendingOAuth({
+    const ticket = await createPendingOAuth({
       email: normalizedEmail,
       name: oauthUser.name,
       provider: oauthUser.provider,
       providerId: oauthUser.providerId,
+      avatarUrl: oauthUser.avatarUrl ?? null,
+      redirect: context.redirect,
       ipAddress: meta?.ipAddress ?? null,
       userAgent: meta?.userAgent ?? null,
     });
 
-    return {
-      exists: false,
-      pendingToken,
-      email: oauthUser.email,
-      name: oauthUser.name,
-      provider: oauthUser.provider,
-    };
+    return { kind: 'pending', ticket };
   }
 
-  async oauthSignup(
-    input: OAuthSignupDto,
-    meta?: { ipAddress?: string; userAgent?: string },
-  ): Promise<OAuthLoginResultDto> {
-    const oauthUser = await oauthService.getUserInfo(
-      input.provider,
-      input.code,
-      input.redirectUri,
-      input.codeVerifier,
-    );
-
-    const existingUser = await this.usersRepo.findByEmail(oauthUser.email);
-    if (existingUser) {
-      throw new ConflictError('An account with this email already exists. Please log in instead.');
+  /** Pending profile for the completion form; does not consume the ticket. */
+  async getPendingOAuthProfile(ticket: string): Promise<OAuthPendingProfileDto> {
+    const pending = await peekPendingOAuth(ticket);
+    if (!pending) {
+      throw new BadRequestError(
+        'Your OAuth session has expired. Please sign in with your provider again.',
+        [{ code: ERROR_CODES.OAUTH_PENDING_INVALID }],
+      );
     }
-
-    const pendingToken = await createPendingOAuth({
-      email: oauthUser.email,
-      name: input.fullName ?? oauthUser.name,
-      provider: oauthUser.provider,
-      providerId: oauthUser.providerId,
-      ipAddress: meta?.ipAddress ?? null,
-      userAgent: meta?.userAgent ?? null,
-    });
-
     return {
-      exists: false,
-      pendingToken,
-      email: oauthUser.email,
-      name: input.fullName ?? oauthUser.name,
-      provider: oauthUser.provider,
+      email: pending.email,
+      name: pending.name,
+      avatarUrl: pending.avatarUrl ?? null,
+      provider: pending.provider,
     };
   }
 
@@ -927,7 +921,7 @@ export class AuthService {
     input: OAuthCompleteDto,
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<AuthResponseDto> {
-    const pending = await consumePendingOAuth(input.pendingToken);
+    const pending = await consumePendingOAuth(input.ticket);
 
     if (!pending) {
       throw new BadRequestError(
@@ -989,7 +983,7 @@ export class AuthService {
 
     logger.info({ userId: user.userId, provider: pending.provider }, 'OAuth individual account created');
 
-    return this.oauthAuthResponse(user.userId, pending.provider, meta);
+    return this.oauthAuthResponse(user.userId, pending, meta);
   }
 
   private async completeOAuthOrganization(
@@ -1033,7 +1027,7 @@ export class AuthService {
       'OAuth organization account created; org admin assigned',
     );
 
-    return this.oauthAuthResponse(user.userId, pending.provider, meta);
+    return this.oauthAuthResponse(user.userId, pending, meta);
   }
 
   private async completeOAuthMember(
@@ -1078,14 +1072,23 @@ export class AuthService {
       'OAuth member account created via invitation',
     );
 
-    return this.oauthAuthResponse(user.userId, pending.provider, meta);
+    return this.oauthAuthResponse(user.userId, pending, meta);
   }
 
   private async oauthAuthResponse(
     userId: number,
-    provider: 'google' | 'github',
+    pending: { provider: 'google' | 'github'; providerId: string; avatarUrl?: string | null },
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<AuthResponseDto> {
+    const provider = pending.provider;
+    await db
+      .update(users)
+      .set({
+        ...(provider === 'google' ? { googleId: pending.providerId } : { githubId: pending.providerId }),
+        ...(pending.avatarUrl ? { avatarUrl: pending.avatarUrl.slice(0, 255) } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(users.userId, userId));
     const user = await this.usersRepo.findById(userId);
     if (!user) {
       throw new Error('OAuth account creation failed.');
