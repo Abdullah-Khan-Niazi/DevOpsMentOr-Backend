@@ -58,7 +58,8 @@ export class AssignmentController {
   }
 
   async listMine(req: Request, res: Response): Promise<Response> {
-    const assignments = await assignmentService.listForStudent(Number(req.user?.sub));
+    const classId = req.query.classId === undefined ? undefined : Number(req.query.classId);
+    const assignments = await assignmentService.listForStudent(Number(req.user?.sub), classId);
     return sendSuccess(res, assignments, 'Your assignments retrieved successfully.');
   }
 

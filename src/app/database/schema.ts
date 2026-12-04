@@ -62,6 +62,9 @@ export const users = mysqlTable(
     registrationIp: varchar('registration_ip', { length: 45 }),
     timezone: varchar('timezone', { length: 50 }).notNull().default('UTC'),
     language: varchar('language', { length: 10 }).notNull().default('en'),
+    /** Stable provider subject ids for OAuth sign-in (matched before email). */
+    googleId: varchar('google_id', { length: 64 }),
+    githubId: varchar('github_id', { length: 64 }),
     twoFactorEnabled: boolean('two_factor_enabled').notNull().default(false),
     twoFactorSecret: varchar('two_factor_secret', { length: 255 }),
     /**
@@ -77,6 +80,8 @@ export const users = mysqlTable(
   (table) => [
     uniqueIndex('users_username_key').on(table.username),
     uniqueIndex('users_email_key').on(table.email),
+    uniqueIndex('users_google_id_key').on(table.googleId),
+    uniqueIndex('users_github_id_key').on(table.githubId),
     index('idx_email').on(table.email),
     index('idx_username').on(table.username),
     index('idx_active').on(table.isActive),

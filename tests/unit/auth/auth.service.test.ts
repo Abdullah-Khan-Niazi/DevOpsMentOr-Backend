@@ -10,7 +10,7 @@ import type { UserWithRoles } from '../../../src/features/users/types';
 import { UserService } from '../../../src/features/users/services/user.service';
 import { ConflictError, ForbiddenError, UnauthorizedError } from '../../../src/shared/errors';
 import { revocationService, totpService, tokenService } from '../../../src/shared/services';
-import { oauthService, OAuthService } from '../../../src/features/auth/services/oauth.service';
+import { OAuthService } from '../../../src/features/auth/services/oauth.service';
 import { consumePendingOAuth } from '../../../src/features/auth/repositories/oauth-pending.repository';
 
 vi.mock('../../../src/shared/services', () => ({
@@ -62,6 +62,7 @@ vi.mock('../../../src/app/cache/redis', () => ({
       redisStore.set(key, value);
       return 'OK';
     }),
+    get: vi.fn(async (key: string) => redisStore.get(key) ?? null),
     getdel: vi.fn(async (key: string) => {
       const value = redisStore.get(key) ?? null;
       redisStore.delete(key);
@@ -102,6 +103,7 @@ vi.mock('../../../src/app/database', () => ({
   db: {
     update: dbMock.rootUpdate,
     transaction: dbMock.transaction,
+    query: { users: { findFirst: vi.fn(async () => undefined) } },
   },
   users: {},
   sessions: {},
@@ -549,51 +551,48 @@ describe('AuthService', () => {
   });
 
   describe('OAuth hardening', () => {
-    it('rejects a redirect URI outside the allowlist with OAUTH_REDIRECT_NOT_ALLOWED before any network call', async () => {
+    const meta = { ipAddress: '1.1.1.1', userAgent: 'vitest' };
+
+    it('builds the redirect URI server-side from PUBLIC_API_URL and API_PREFIX', () => {
       const real = new OAuthService();
-      await expect(real.getUserInfo('google', 'code', 'https://evil.example/callback', 'verifier')).rejects.toMatchObject({
-        statusCode: 400,
-        errors: [{ code: 'OAUTH_REDIRECT_NOT_ALLOWED' }],
-      });
-      await expect(real.getUserInfo('github', 'code', 'http://localhost:5173/api/auth/callback/google/', 'verifier')).rejects.toMatchObject({
-        errors: [{ code: 'OAUTH_REDIRECT_NOT_ALLOWED' }],
-      });
+      expect(real.redirectUri('google')).toMatch(/\/auth\/oauth\/google\/callback$/);
     });
 
-    it('oauthLogin forwards provider, code, redirectUri and codeVerifier to the provider exchange', async () => {
-      vi.mocked(oauthService.getUserInfo).mockResolvedValue({ provider: 'google', providerId: 'g-1', email: 'New@Example.com', name: 'New User' } as never);
-      vi.mocked(users.findByEmail).mockResolvedValue(null);
-      await service.oauthLogin({
-        provider: 'google', code: 'auth-code', redirectUri: 'http://localhost:5173/api/auth/callback/google', codeVerifier: 'v'.repeat(43),
-      } as never);
-      expect(oauthService.getUserInfo).toHaveBeenCalledWith('google', 'auth-code', 'http://localhost:5173/api/auth/callback/google', 'v'.repeat(43));
+    it('rejects unverified provider emails with email_unverified', async () => {
+      await expect(
+        service.oauthCallback({ provider: 'google', providerId: 'g-1', email: 'a@b.co', name: 'A', emailVerified: false }, { redirect: '/dashboard' }, meta),
+      ).rejects.toMatchObject({ code: 'email_unverified' });
     });
 
-    it('oauthSignup forwards the codeVerifier too', async () => {
-      vi.mocked(oauthService.getUserInfo).mockResolvedValue({ provider: 'github', providerId: 'h-1', email: 'new@example.com', name: 'New' } as never);
+    it('a new identity yields a pending ticket carrying the redirect', async () => {
       vi.mocked(users.findByEmail).mockResolvedValue(null);
-      await service.oauthSignup({
-        provider: 'github', code: 'c', redirectUri: 'http://localhost:5173/api/auth/callback/github', codeVerifier: 'x'.repeat(43),
-      } as never);
-      expect(oauthService.getUserInfo).toHaveBeenCalledWith('github', 'c', 'http://localhost:5173/api/auth/callback/github', 'x'.repeat(43));
+      const result = await service.oauthCallback(
+        { provider: 'google', providerId: 'g-1', email: 'New@Example.com', name: 'New User', emailVerified: true },
+        { redirect: '/labs' },
+        meta,
+      );
+      expect(result.kind).toBe('pending');
+      const ticket = (result as { ticket: string }).ticket;
+      expect(ticket).toMatch(/^[0-9a-f]{48}$/);
+      await expect(service.getPendingOAuthProfile(ticket)).resolves.toMatchObject({ email: 'new@example.com', provider: 'google' });
     });
 
     it('a pending token is one-time: after it was consumed, completing registration is OAUTH_PENDING_INVALID', async () => {
-      vi.mocked(oauthService.getUserInfo).mockResolvedValue({ provider: 'google', providerId: 'g-1', email: 'new@example.com', name: 'New User' } as never);
       vi.mocked(users.findByEmail).mockResolvedValue(null);
-      const result = await service.oauthLogin({
-        provider: 'google', code: 'c', redirectUri: 'http://localhost:5173/api/auth/callback/google', codeVerifier: 'v'.repeat(43),
-      } as never) as { pendingToken: string };
-      expect(result.pendingToken).toMatch(/^[0-9a-f]{48}$/);
+      const result = await service.oauthCallback(
+        { provider: 'google', providerId: 'g-1', email: 'new@example.com', name: 'New User', emailVerified: true },
+        { redirect: '/dashboard' },
+      ) as unknown as { ticket: string };
+      expect(result.ticket).toMatch(/^[0-9a-f]{48}$/);
 
-      await expect(consumePendingOAuth(result.pendingToken)).resolves.toMatchObject({ email: 'new@example.com', provider: 'google' });
-      await expect(consumePendingOAuth(result.pendingToken)).resolves.toBeNull();
-      await expect(service.completeOAuthRegistration({ pendingToken: result.pendingToken, accountType: 'individual' } as never))
+      await expect(consumePendingOAuth(result.ticket)).resolves.toMatchObject({ email: 'new@example.com', provider: 'google' });
+      await expect(consumePendingOAuth(result.ticket)).resolves.toBeNull();
+      await expect(service.completeOAuthRegistration({ ticket: result.ticket, accountType: 'individual' } as never))
         .rejects.toMatchObject({ statusCode: 400, errors: [{ code: 'OAUTH_PENDING_INVALID' }] });
     });
 
     it('an unknown pending token is OAUTH_PENDING_INVALID', async () => {
-      await expect(service.completeOAuthRegistration({ pendingToken: 'f'.repeat(48), accountType: 'individual' } as never))
+      await expect(service.completeOAuthRegistration({ ticket: 'f'.repeat(48), accountType: 'individual' } as never))
         .rejects.toMatchObject({ errors: [{ code: 'OAUTH_PENDING_INVALID' }] });
     });
   });

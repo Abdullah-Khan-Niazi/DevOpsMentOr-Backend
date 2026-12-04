@@ -90,41 +90,22 @@ export interface AuthSessionBodyDto {
 
 export type OAuthProvider = 'google' | 'github';
 
-export interface OAuthLoginDto {
-  provider: OAuthProvider;
-  code: string;
-  redirectUri: string;
-  /** PKCE (RFC 7636) code verifier sent with the code exchange. */
-  codeVerifier: string;
-}
+export type OAuthCallbackResultDto =
+  | { kind: 'session'; auth: AuthResponseDto }
+  | { kind: 'pending'; ticket: string };
 
-export interface OAuthSignupDto {
-  provider: OAuthProvider;
-  code: string;
-  redirectUri: string;
-  /** PKCE (RFC 7636) code verifier sent with the code exchange. */
-  codeVerifier: string;
-  username?: string;
-  fullName?: string;
-}
+export type OAuthIntent = 'login' | 'signup';
 
-/**
- * Returned by oauth login/signup when no local account exists yet. The caller
- * must finish onboarding (choose account type + details) and exchange this
- * single-use token at /auth/oauth/complete.
- */
-export interface OAuthPendingResultDto {
-  exists: false;
-  pendingToken: string;
+/** Profile held server-side between the provider callback and onboarding completion. */
+export interface OAuthPendingProfileDto {
   email: string;
   name: string;
+  avatarUrl: string | null;
   provider: OAuthProvider;
 }
 
-export type OAuthLoginResultDto = AuthResponseDto | OAuthPendingResultDto;
-
 interface BaseOAuthComplete {
-  pendingToken: string;
+  ticket: string;
   username?: string;
   fullName?: string;
 }
@@ -140,6 +121,7 @@ export interface OAuthUserInfo {
   email: string;
   name: string;
   avatarUrl?: string;
+  emailVerified: boolean;
 }
 
 export interface SetPasswordDto {

@@ -479,6 +479,15 @@ orgRoutes.delete(
   asyncHandler((req, res) => assignmentController.remove(req, res)),
 );
 
+/** Assignments of the student's own classes, optionally scoped with `?classId=`. */
+orgRoutes.get(
+  '/student/my-class/assignments',
+  authenticate,
+  authorizePermissions(PERMISSIONS.ENROLLMENT_READ),
+  validateRequest(myClassQuerySchema, 'query'),
+  asyncHandler((req, res) => assignmentController.listMine(req, res)),
+);
+
 /** Student task board: every assignment across active class memberships. */
 orgRoutes.get(
   '/student/assignments',

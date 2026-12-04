@@ -102,18 +102,18 @@ export const logoutSchema = z.object({}).strict();
 
 export const logoutAllSchema = z.object({}).strict();
 
-// PKCE (RFC 7636) verifier: 43-128 unreserved characters. The redirect URI is
-// checked against the exact OAUTH_REDIRECT_URIS allowlist in OAuthService.
-export const oAuthLoginSchema = z
+const oauthProviderEnum = z.enum(['google', 'github']);
+
+export const oAuthProviderParamSchema = z.object({ provider: oauthProviderEnum });
+
+export const oAuthStartQuerySchema = z
   .object({
-    provider: z.enum(['google', 'github']),
-    code: z.string().min(1, 'Authorization code is required.'),
-    redirectUri: z.string().url('Invalid redirect URI.').max(2048),
-    codeVerifier: z
-      .string({ required_error: 'PKCE code verifier is required.' })
-      .regex(/^[A-Za-z0-9._~-]{43,128}$/, 'Invalid PKCE code verifier.'),
+    intent: z.enum(['login', 'signup']).default('login'),
+    redirect: z.string().max(2048).optional(),
   })
   .strip();
+
+export const oAuthTicketParamSchema = z.object({ ticket: z.string().regex(/^[0-9a-f]{48}$/, 'Invalid ticket.') });
 
 const optionalOAuthFullName = z
   .string()
@@ -132,29 +132,24 @@ const optionalOAuthUsername = z
   .nullable()
   .transform((v) => (v && v.length >= 3 ? v : undefined));
 
-export const oAuthSignupSchema = oAuthLoginSchema.extend({
-  username: optionalOAuthUsername,
-  fullName: optionalOAuthFullName,
-});
-
 export const oAuthCompleteSchema = z
   .discriminatedUnion('accountType', [
     z.object({
       accountType: z.literal('individual'),
-      pendingToken: z.string({ required_error: 'Missing OAuth session. Please sign in with your provider again.' }).min(1, 'Missing OAuth session.'),
+      ticket: z.string({ required_error: 'Missing OAuth session. Please sign in with your provider again.' }).min(1, 'Missing OAuth session.'),
       username: optionalOAuthUsername,
       fullName: optionalOAuthFullName,
     }).strip(),
     z.object({
       accountType: z.literal('organization'),
-      pendingToken: z.string({ required_error: 'Missing OAuth session. Please sign in with your provider again.' }).min(1, 'Missing OAuth session.'),
+      ticket: z.string({ required_error: 'Missing OAuth session. Please sign in with your provider again.' }).min(1, 'Missing OAuth session.'),
       username: optionalOAuthUsername,
       fullName: optionalOAuthFullName,
       organization: organizationSchema,
     }).strip(),
     z.object({
       accountType: z.literal('member'),
-      pendingToken: z.string({ required_error: 'Missing OAuth session. Please sign in with your provider again.' }).min(1, 'Missing OAuth session.'),
+      ticket: z.string({ required_error: 'Missing OAuth session. Please sign in with your provider again.' }).min(1, 'Missing OAuth session.'),
       username: optionalOAuthUsername,
       fullName: optionalOAuthFullName,
       invitationCode: z.string({ required_error: 'Invitation code is required.' }).trim().min(1, 'Invitation code is required.'),

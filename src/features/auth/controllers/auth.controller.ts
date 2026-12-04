@@ -21,8 +21,6 @@ import type {
   IssuedAuthTokensDto,
   LoginDto,
   OAuthCompleteDto,
-  OAuthLoginDto,
-  OAuthSignupDto,
   RegisterDto,
   ResetPasswordDto,
   ResendVerificationDto,
@@ -116,32 +114,6 @@ export class AuthController {
     const userId = Number(req.user?.sub);
     const result = await authService.getMe(userId);
     return sendSuccess(res, result, 'User retrieved successfully.', HTTP_STATUS.OK);
-  }
-
-  async oauthLogin(req: Request, res: Response): Promise<Response> {
-    const result = await authService.oauthLogin(req.body as OAuthLoginDto, {
-      ipAddress: req.ip,
-      userAgent: req.headers['user-agent'],
-    });
-
-    if (!('tokens' in result)) {
-      return sendSuccess(res, result, 'OAuth account setup required.', HTTP_STATUS.OK);
-    }
-
-    return sendSuccess(res, issueSession(res, result), 'OAuth login successful.', HTTP_STATUS.OK);
-  }
-
-  async oauthSignup(req: Request, res: Response): Promise<Response> {
-    const result = await authService.oauthSignup(req.body as OAuthSignupDto, {
-      ipAddress: req.ip,
-      userAgent: req.headers['user-agent'],
-    });
-
-    if (!('tokens' in result)) {
-      return sendSuccess(res, result, 'OAuth account setup required.', HTTP_STATUS.OK);
-    }
-
-    return sendSuccess(res, issueSession(res, result), 'OAuth signup successful.', HTTP_STATUS.CREATED);
   }
 
   async oauthComplete(req: Request, res: Response): Promise<Response> {

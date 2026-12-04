@@ -1,6 +1,7 @@
+import crypto from 'node:crypto';
 import https from 'https';
 import { env } from '../../../app/config/env';
-import { BadRequestError, ERROR_CODES } from '../../../shared/errors';
+import { BadRequestError } from '../../../shared/errors';
 import type { OAuthProvider, OAuthUserInfo } from '../dto/auth.dto';
 
 interface TokenResponse {
@@ -106,12 +107,27 @@ function requestJson(
   });
 }
 
+export type OAuthErrorCode =
+  | 'access_denied'
+  | 'state_mismatch'
+  | 'email_unverified'
+  | 'account_conflict'
+  | 'provider_error';
+
+/** Thrown inside the callback flow; mapped to `/auth/complete?status=error&code=...`. */
+export class OAuthFlowError extends Error {
+  constructor(public readonly code: OAuthErrorCode) {
+    super(code);
+    this.name = 'OAuthFlowError';
+  }
+}
+
 export class OAuthService {
   private async exchangeCode(
     provider: OAuthProvider,
     code: string,
     redirectUri: string,
-    codeVerifier: string,
+    codeVerifier?: string,
   ): Promise<string> {
     const configs: Record<
       OAuthProvider,
@@ -139,9 +155,11 @@ export class OAuthService {
       client_id: config.clientId,
       client_secret: config.clientSecret,
       redirect_uri: redirectUri,
-      code_verifier: codeVerifier,
       grant_type: 'authorization_code',
     });
+    if (codeVerifier) {
+      params.set('code_verifier', codeVerifier);
+    }
 
     const response = await requestJson(config.tokenUrl, {
       method: 'POST',
@@ -196,6 +214,7 @@ export class OAuthService {
       email: user.email,
       name: user.name || user.email.split('@')[0],
       avatarUrl: user.picture,
+      emailVerified: user.verified_email === true,
     };
   }
 
@@ -248,23 +267,69 @@ export class OAuthService {
       email: primaryEmail,
       name: user.name ?? user.login,
       avatarUrl: user.avatar_url,
+      // Only verified addresses are ever accepted from GitHub (public profile or /user/emails).
+      emailVerified: true,
     };
   }
 
-  async getUserInfo(
-    provider: OAuthProvider,
-    code: string,
-    redirectUri: string,
-    codeVerifier: string,
-  ): Promise<OAuthUserInfo> {
-    if (!env.OAUTH_REDIRECT_URIS.includes(redirectUri)) {
-      throw new BadRequestError('Redirect URI is not allowed.', [
-        { code: ERROR_CODES.OAUTH_REDIRECT_NOT_ALLOWED },
-      ]);
+  /** Callback URL registered with the providers; always built server-side from config. */
+  redirectUri(provider: OAuthProvider): string {
+    const base = env.PUBLIC_API_URL.replace(/\/+$/, '');
+    return `${base}${env.API_PREFIX}/auth/oauth/${provider}/callback`;
+  }
+
+  isConfigured(provider: OAuthProvider): boolean {
+    return provider === 'google'
+      ? Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET)
+      : Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET);
+  }
+
+  /** Random URL-safe value used for OAuth `state`. */
+  generateState(): string {
+    return crypto.randomBytes(32).toString('base64url');
+  }
+
+  /** PKCE (RFC 7636) S256 verifier/challenge pair. */
+  generatePkce(): { verifier: string; challenge: string } {
+    const verifier = crypto.randomBytes(48).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    return { verifier, challenge };
+  }
+
+  buildAuthorizeUrl(provider: OAuthProvider, state: string, codeChallenge?: string): string {
+    if (!this.isConfigured(provider)) {
+      throw new BadRequestError(`${provider} OAuth is not configured.`);
+    }
+    const redirectUri = this.redirectUri(provider);
+
+    if (provider === 'google') {
+      const params = new URLSearchParams({
+        client_id: env.GOOGLE_CLIENT_ID ?? '',
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        scope: 'openid email profile',
+        state,
+        prompt: 'select_account',
+      });
+      if (codeChallenge) {
+        params.set('code_challenge', codeChallenge);
+        params.set('code_challenge_method', 'S256');
+      }
+      return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
     }
 
-    // The access token stays local to this call: it is never returned or logged.
-    const accessToken = await this.exchangeCode(provider, code, redirectUri, codeVerifier);
+    const params = new URLSearchParams({
+      client_id: env.GITHUB_CLIENT_ID ?? '',
+      redirect_uri: redirectUri,
+      scope: 'read:user user:email',
+      state,
+    });
+    return `https://github.com/login/oauth/authorize?${params.toString()}`;
+  }
+
+  /** Exchanges the code server-side and fetches the provider profile. The access token never leaves this call. */
+  async getUserInfo(provider: OAuthProvider, code: string, codeVerifier?: string): Promise<OAuthUserInfo> {
+    const accessToken = await this.exchangeCode(provider, code, this.redirectUri(provider), codeVerifier);
 
     switch (provider) {
       case 'google':
