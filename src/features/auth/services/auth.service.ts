@@ -834,7 +834,7 @@ export class AuthService {
 
   /**
    * Resolves a verified provider identity after the server-side callback.
-   * Existing account (matched by provider id, then verified email) gets a
+   * Existing account (matched by the provider's verified email) gets a
    * session; otherwise the profile is parked behind a single-use ticket.
    */
   async oauthCallback(
@@ -847,23 +847,7 @@ export class AuthService {
     }
 
     const normalizedEmail = oauthUser.email.trim().toLowerCase();
-    const idColumn = oauthUser.provider === 'google' ? users.googleId : users.githubId;
-    const idKey = oauthUser.provider === 'google' ? 'googleId' : 'githubId';
-
-    const byProviderId = await db.query.users.findFirst({ where: eq(idColumn, oauthUser.providerId) });
-    let existingUser = byProviderId ? await this.usersRepo.findById(byProviderId.userId) : null;
-    let needsLink = false;
-
-    if (!existingUser) {
-      existingUser = await this.usersRepo.findByEmail(normalizedEmail);
-      if (existingUser) {
-        const linkedId = (existingUser as unknown as Record<string, string | null | undefined>)[idKey];
-        if (linkedId && linkedId !== oauthUser.providerId) {
-          throw new OAuthFlowError('account_conflict');
-        }
-        needsLink = true;
-      }
-    }
+    const existingUser = await this.usersRepo.findByEmail(normalizedEmail);
 
     if (existingUser) {
       const accountStatus = getUserStatus(existingUser);
@@ -877,16 +861,11 @@ export class AuthService {
         throw new OAuthFlowError('account_conflict');
       }
 
-      const patch: Record<string, unknown> = {};
-      if (needsLink) patch[idKey] = oauthUser.providerId;
       if (!existingUser.isVerified) {
-        patch.isVerified = true;
         existingUser.isVerified = true;
-      }
-      if (Object.keys(patch).length > 0) {
         await db
           .update(users)
-          .set({ ...patch, updatedAt: new Date() })
+          .set({ isVerified: true, updatedAt: new Date() })
           .where(eq(users.userId, existingUser.userId));
       }
 
@@ -1089,14 +1068,12 @@ export class AuthService {
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<AuthResponseDto> {
     const provider = pending.provider;
-    await db
-      .update(users)
-      .set({
-        ...(provider === 'google' ? { googleId: pending.providerId } : { githubId: pending.providerId }),
-        ...(pending.avatarUrl ? { avatarUrl: pending.avatarUrl.slice(0, 255) } : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(users.userId, userId));
+    if (pending.avatarUrl) {
+      await db
+        .update(users)
+        .set({ avatarUrl: pending.avatarUrl.slice(0, 255), updatedAt: new Date() })
+        .where(eq(users.userId, userId));
+    }
     const user = await this.usersRepo.findById(userId);
     if (!user) {
       throw new Error('OAuth account creation failed.');
