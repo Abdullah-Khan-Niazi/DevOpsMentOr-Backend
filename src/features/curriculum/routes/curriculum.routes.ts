@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { PERMISSIONS } from '../../../shared/constants';
-import { authenticate, authorizePermissions, validateRequest } from '../../../shared/middleware';
+import { authenticate, authorizePermissions, rateLimit, validateRequest } from '../../../shared/middleware';
 import { asyncHandler } from '../../../shared/utils';
+import { publicCurriculumController } from '../controllers/public-curriculum.controller';
 import { curriculumController } from '../controllers/curriculum.controller';
 import {
   courseIdParamSchema,
@@ -14,6 +15,13 @@ import {
  * reads return 200 for any published course; content reads enforce course access.
  */
 const curriculumRoutes = Router();
+
+/** Public catalog (no session): registered before the authenticated routes. */
+curriculumRoutes.get(
+  '/public',
+  rateLimit({ scope: 'curriculum-public', windowSeconds: 60, max: 60 }),
+  asyncHandler((req, res) => publicCurriculumController.getPublic(req, res)),
+);
 
 curriculumRoutes.use(authenticate, authorizePermissions(PERMISSIONS.CURRICULUM_READ));
 
