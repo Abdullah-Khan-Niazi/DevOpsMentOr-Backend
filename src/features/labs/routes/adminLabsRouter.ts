@@ -11,16 +11,15 @@ import { asyncHandler } from '../../../shared/utils';
 import { adminLabController } from '../controllers/AdminLabController';
 import {
   adminTerminateBodySchema,
-  catalogQuerySchema,
+  confirmQuerySchema,
   createLabSchema,
   createTrackSchema,
-  importCatalogLabSchema,
   instanceIdParamSchema,
   labIdParamSchema,
   labInstancesQuerySchema,
   publishLabSchema,
   saveLabSpecSchema,
-  testCheckSchema,
+  testRunSchema,
   trackContentAttachSchema,
   trackContentParamSchema,
   trackContentPatchSchema,
@@ -48,22 +47,6 @@ adminLabsRouter.get(
   asyncHandler((req, res) => adminLabController.listLabs(req, res)),
 );
 
-adminLabsRouter.get(
-  '/labs/catalog',
-  authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
-  rateLimit({ windowSeconds: 60, max: 30, scope: 'admin-lab-catalog', keyBy: 'user' }),
-  validateRequest(catalogQuerySchema, 'query'),
-  asyncHandler((req, res) => adminLabController.catalog(req, res)),
-);
-
-adminLabsRouter.post(
-  '/labs/import',
-  authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
-  rateLimit({ windowSeconds: 60, max: 10, scope: 'admin-lab-import', keyBy: 'user' }),
-  validateRequest(importCatalogLabSchema, 'body'),
-  asyncHandler((req, res) => adminLabController.importLab(req, res)),
-);
-
 adminLabsRouter.post(
   '/labs/spec/validate',
   authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
@@ -89,6 +72,7 @@ adminLabsRouter.patch(
   '/labs/:labId',
   authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
   validateRequest(labIdParamSchema, 'params'),
+  validateRequest(confirmQuerySchema, 'query'),
   validateRequest(updateLabSchema, 'body'),
   asyncHandler((req, res) => adminLabController.updateLab(req, res)),
 );
@@ -97,6 +81,7 @@ adminLabsRouter.put(
   '/labs/:labId/spec',
   authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
   validateRequest(labIdParamSchema, 'params'),
+  validateRequest(confirmQuerySchema, 'query'),
   validateRequest(saveLabSpecSchema, 'body'),
   asyncHandler((req, res) => adminLabController.saveSpec(req, res)),
 );
@@ -117,12 +102,26 @@ adminLabsRouter.delete(
 );
 
 adminLabsRouter.post(
-  '/labs/:labId/test-check',
+  '/labs/:labId/duplicate',
   authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
-  rateLimit({ windowSeconds: 60, max: 30, scope: 'admin-lab-test-check', keyBy: 'user', failClosed: true }),
   validateRequest(labIdParamSchema, 'params'),
-  validateRequest(testCheckSchema, 'body'),
-  asyncHandler((req, res) => adminLabController.testCheck(req, res)),
+  asyncHandler((req, res) => adminLabController.duplicateLab(req, res)),
+);
+
+adminLabsRouter.get(
+  '/labs/:labId/export',
+  authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
+  validateRequest(labIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminLabController.exportLab(req, res)),
+);
+
+adminLabsRouter.post(
+  '/labs/:labId/test-run',
+  authorizePermissions(PERMISSIONS.PLATFORM_LABS_MANAGE),
+  rateLimit({ windowSeconds: 60, max: 30, scope: 'admin-lab-test-run', keyBy: 'user', failClosed: true }),
+  validateRequest(labIdParamSchema, 'params'),
+  validateRequest(testRunSchema, 'body'),
+  asyncHandler((req, res) => adminLabController.testRun(req, res)),
 );
 
 /* ── Tracks ───────────────────────────────────────────────────────────── */
