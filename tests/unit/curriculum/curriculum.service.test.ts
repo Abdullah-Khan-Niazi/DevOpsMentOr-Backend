@@ -1,23 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../../src/shared/errors';
 import { AdminCurriculumService, type AdminCurriculumServiceDeps } from '../../../src/features/curriculum/services/AdminCurriculumService';
+import { deleteResourcesForOwner } from '../../../src/features/content/services/content-resource.service';
 import {
   CurriculumService,
-  moduleSlidesUrl,
   type CurriculumServiceDeps,
 } from '../../../src/features/curriculum/services/CurriculumService';
 
-const configEnv = vi.hoisted(() => ({ SLIDES_PUBLIC_BASE_URL: 'http://localhost:5050/assets' }));
-
-vi.mock('../../../src/app/config', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/app/config')>();
-  return { ...actual, env: new Proxy(actual.env, {
-    get: (target, prop) => (prop === 'SLIDES_PUBLIC_BASE_URL' ? configEnv.SLIDES_PUBLIC_BASE_URL : Reflect.get(target, prop)),
-  }) };
-});
 vi.mock('../../../src/app/database', () => ({
   db: { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ tag: 'tx' })) },
 }));
+vi.mock('../../../src/features/content/services/content-resource.service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/features/content/services/content-resource.service')>();
+  return { ...actual, deleteResourcesForOwner: vi.fn(async () => undefined) };
+});
 vi.mock('../../../src/features/curriculum/services/curriculum-slug.service', () => ({
   curriculumSlugService: { recomputeCourse: vi.fn(async () => undefined) },
 }));
@@ -27,11 +23,15 @@ type Fn = ReturnType<typeof vi.fn>;
 const learner = { userId: 7, ipAddress: '127.0.0.1', userAgent: 'vitest', roles: [] };
 const admin = { userId: 9, ipAddress: '127.0.0.1', userAgent: 'vitest' };
 
+const taskStep = (id: string) => ({
+  id, title: id, instructions: id, kind: 'task', setup: [],
+  check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } },
+  hints: [], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+});
 const validSpec = {
-  version: 2, mode: 'guided', scenario: { intro: '', setup: [] }, completionBonus: 50,
-  steps: [
-    { id: 's1', title: 'a', instructions: 'a', kind: 'task', setup: [], check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } }, hints: [], points: 25 },
-    { id: 's2', title: 'b', instructions: 'b', kind: 'task', setup: [], check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } }, hints: [], points: 25 },
+  version: 3, mode: 'guided', scenario: { intro: '', setup: [] }, completionBonus: 50,
+  tasks: [
+    { id: 't1', title: 'Task one', instructions: 'Do the first thing', steps: [taskStep('t1-s1'), taskStep('t1-s2')] },
   ],
 };
 
@@ -97,21 +97,28 @@ function makeRepo(): Record<string, Fn> {
   };
 }
 
-function makeService(repoOverrides: Record<string, Fn> = {}, canAccess = true) {
+function makeContent(overrides: Partial<Record<'moduleDeckUrls' | 'listCourseLearnerResources', Fn>> = {}) {
+  return {
+    moduleDeckUrls: vi.fn(async () => new Map<number, string>()),
+    listCourseLearnerResources: vi.fn(async () => ({ courseId: 1, resources: [] })),
+    ...overrides,
+  };
+}
+
+function makeService(repoOverrides: Record<string, Fn> = {}, canAccess = true, content = makeContent()) {
   const repo = { ...makeRepo(), ...repoOverrides };
   const access = {
     getCourseAccess: vi.fn(async () => (canAccess
       ? { canAccess: true, reason: 'free', message: null }
       : { canAccess: false, reason: 'premium_required', message: 'Upgrade to access this course.' })),
   };
-  const service = new CurriculumService({ repo, access } as unknown as CurriculumServiceDeps);
-  return { service, repo, access };
+  const service = new CurriculumService({ repo, access, content } as unknown as CurriculumServiceDeps);
+  return { service, repo, access, content };
 }
 
 describe('CurriculumService learner reads', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    configEnv.SLIDES_PUBLIC_BASE_URL = 'http://localhost:5050/assets';
   });
 
   it('has no canonical-course API any more', () => {
@@ -199,10 +206,13 @@ describe('CurriculumService learner reads', () => {
 
   describe('getLesson', () => {
     it('returns the lesson with the module slug and slidesUrl when entitled', async () => {
-      const { service } = makeService();
+      const content = makeContent({
+        moduleDeckUrls: vi.fn(async () => new Map([[10, 'https://r2.example/decks/module-1.pdf']])),
+      });
+      const { service } = makeService({}, true, content);
       const lesson = await service.getLesson(learner, 20);
       expect(lesson).toMatchObject({ lessonId: 20, courseId: 1, content: 'Body', kind: 'lesson', moduleSlug: 'C01M01' });
-      expect(lesson.slidesUrl).toBe('http://localhost:5050/assets/slides/C01M01.pdf');
+      expect(lesson.slidesUrl).toBe('https://r2.example/decks/module-1.pdf');
     });
 
     it('403 COURSE_ACCESS_DENIED with the reason when not entitled', async () => {
@@ -256,19 +266,34 @@ describe('CurriculumService learner reads', () => {
   });
 });
 
-describe('moduleSlidesUrl', () => {
-  beforeEach(() => {
-    configEnv.SLIDES_PUBLIC_BASE_URL = 'http://localhost:5050/assets';
+describe('learner deck URLs and resources', () => {
+  it('module DTOs carry the presigned module deck URL from content resources, null without a deck', async () => {
+    const content = makeContent({
+      moduleDeckUrls: vi.fn(async () => new Map([[10, 'https://r2.example/decks/module-1.pdf']])),
+    });
+    const { service, content: spy } = makeService({}, true, content);
+    const modules = await service.listCourseModules(1);
+    expect(spy.moduleDeckUrls).toHaveBeenCalledWith([10]);
+    expect(modules[0].slidesUrl).toBe('https://r2.example/decks/module-1.pdf');
+
+    const { service: bare } = makeService();
+    const [module] = await bare.listCourseModules(1);
+    expect(module.slidesUrl).toBeNull();
   });
 
-  it('builds the URL from SLIDES_PUBLIC_BASE_URL and the module slug', () => {
-    expect(moduleSlidesUrl('C02M03')).toBe('http://localhost:5050/assets/slides/C02M03.pdf');
+  it('getCourseResources returns the content resolver list for an entitled learner', async () => {
+    const payload = { courseId: 1, resources: [] };
+    const content = makeContent({ listCourseLearnerResources: vi.fn(async () => payload) });
+    const { service } = makeService({}, true, content);
+    await expect(service.getCourseResources(learner, 1)).resolves.toBe(payload);
+    expect(content.listCourseLearnerResources).toHaveBeenCalledWith(1);
   });
 
-  it('is null when the base URL is empty or the module has no slug', () => {
-    expect(moduleSlidesUrl(null)).toBeNull();
-    configEnv.SLIDES_PUBLIC_BASE_URL = '';
-    expect(moduleSlidesUrl('C02M03')).toBeNull();
+  it('getCourseResources is 403 COURSE_ACCESS_DENIED without access and never lists resources', async () => {
+    const content = makeContent();
+    const { service } = makeService({}, false, content);
+    await expect(service.getCourseResources(learner, 1)).rejects.toBeInstanceOf(ForbiddenError);
+    expect(content.listCourseLearnerResources).not.toHaveBeenCalled();
   });
 });
 
@@ -318,5 +343,12 @@ describe('AdminCurriculumService modules (course-scoped)', () => {
     const { service, repo } = makeAdmin({ hasModuleLearnerData: vi.fn(async () => true) });
     await expect(service.deleteModule(admin, 10)).rejects.toBeInstanceOf(ConflictError);
     expect(repo.deleteModule).not.toHaveBeenCalled();
+  });
+
+  it('deletes the module resources in the same transaction as the module', async () => {
+    const { service, repo } = makeAdmin();
+    await service.deleteModule(admin, 10);
+    expect(deleteResourcesForOwner).toHaveBeenCalledWith('module', 10, { tag: 'tx' });
+    expect(repo.deleteModule).toHaveBeenCalledWith(10, { tag: 'tx' });
   });
 });

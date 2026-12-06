@@ -54,10 +54,10 @@ function makeRepo() {
   };
 }
 
-function makeService(repoOverrides: Record<string, Fn> = {}, lab: unknown = { labId: 3, labName: 'Linux Lab', isPremium: false }) {
+function makeService(repoOverrides: Record<string, Fn> = {}, image: unknown = { imageId: 3, name: 'base', isActive: true }) {
   const repo = { ...makeRepo(), ...repoOverrides };
   const audit = { record: vi.fn(async () => undefined) };
-  const labs = { findLabById: vi.fn(async () => lab) };
+  const labs = { findImageById: vi.fn(async () => image) };
   const service = new QuizService({ repo, audit, labs } as unknown as QuizServiceDeps);
   return { service, repo, audit, labs };
 }
@@ -105,7 +105,7 @@ describe('QuizService question authoring', () => {
     const { service, repo } = makeService();
     const config = {
       wrongPenalty: 2, guessPenalty: 0,
-      terminal: { labId: 3, mode: 'check', answerFormat: null, setup: [], check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } } },
+      terminal: { imageId: 3, mode: 'check', answerFormat: null, setup: [], check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } } },
     };
     await service.createQuestion(actor, 30, { questionText: 'q', questionType: 'terminal', config, points: 10, explanation: null, answers: [] });
     expect(repo.createQuestion).toHaveBeenCalled();
@@ -115,30 +115,30 @@ describe('QuizService question authoring', () => {
   it('rejects a terminal check question that carries answers', async () => {
     const { service } = makeService();
     const config = {
-      terminal: { labId: 3, mode: 'check', answerFormat: null, setup: [], check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } } },
+      terminal: { imageId: 3, mode: 'check', answerFormat: null, setup: [], check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } } },
     };
     await expect(service.createQuestion(actor, 30, {
       questionText: 'q', questionType: 'terminal', config, points: 10, explanation: null, answers: [a('x', true, 1)],
     })).rejects.toBeInstanceOf(ValidationError);
   });
 
-  it('404s LAB_NOT_FOUND when the terminal lab does not exist', async () => {
+  it('404s LAB_IMAGE_NOT_FOUND when the terminal image does not exist', async () => {
     const { service, repo } = makeService({}, null);
-    const config = { terminal: { labId: 77, mode: 'answer', answerFormat: 'text', setup: [] } };
+    const config = { terminal: { imageId: 77, mode: 'answer', answerFormat: 'text', setup: [] } };
     await expect(service.createQuestion(actor, 30, {
       questionText: 'q', questionType: 'terminal', config, points: 10, explanation: null, answers: [a('42', true, 1)],
     })).rejects.toMatchObject({ statusCode: 404 });
     expect(repo.createQuestion).not.toHaveBeenCalled();
   });
 
-  it('warns when a premium lab sits in a free course', async () => {
-    const { service } = makeService({}, { labId: 3, labName: 'Linux Lab', isPremium: true });
-    const config = { terminal: { labId: 3, mode: 'answer', answerFormat: 'text', setup: [] } };
+  it('warns when the terminal image is inactive', async () => {
+    const { service } = makeService({}, { imageId: 3, name: 'base', isActive: false });
+    const config = { terminal: { imageId: 3, mode: 'answer', answerFormat: 'text', setup: [] } };
     const result = await service.createQuestion(actor, 30, {
       questionText: 'q', questionType: 'terminal', config, points: 10, explanation: null, answers: [a('42', true, 1)],
     });
     expect(result.warnings).toHaveLength(1);
-    expect(result.warnings[0]).toContain('premium lab');
+    expect(result.warnings[0]).toContain('inactive');
   });
 
   it('refuses a type change on a question that has learner answers', async () => {
