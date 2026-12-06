@@ -24,6 +24,7 @@ import {
   moduleIdParamSchema,
   orgIdParamSchema,
   quizIdParamSchema,
+  orgStudentsQuerySchema,
   staffCourseQuerySchema,
   submitQuizAnswerSchema,
   terminalStageBodySchema,
@@ -194,7 +195,7 @@ progressRouter.get(
   '/org/:orgId/students',
   authorizePermissions(PERMISSIONS.PROGRESS_ORG_READ),
   validateRequest(orgIdParamSchema, 'params'),
-  validateRequest(staffCourseQuerySchema, 'query'),
+  validateRequest(orgStudentsQuerySchema, 'query'),
   asyncHandler((req, res) => progressController.getOrgStudents(req, res)),
 );
 
