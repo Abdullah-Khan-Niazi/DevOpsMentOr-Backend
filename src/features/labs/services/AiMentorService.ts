@@ -9,7 +9,7 @@ import { HTTP_STATUS } from '../../../shared/constants';
 import { activityLogService } from '../../progress/services/ActivityLogService';
 import { courseAccessService, type CourseAccessService } from '../../orgs/services/course-access.service';
 import type { AiMentorSessionDto } from '../dto/labs.dto';
-import type { LabSpecV2, LabStepV2 } from '../dto/lab-spec.dto';
+import type { LabSpec, LabStepFlat } from '../dto/lab-spec.dto';
 import type { LlmApiAdapter } from '../adapters/llm-api.adapter';
 import { llmApiAdapter } from '../adapters/llm-api.adapter';
 import type { EntitlementService } from './EntitlementService';
@@ -57,7 +57,7 @@ interface MentorLabContext {
   labName: string;
   description: string | null;
   scenarioIntro: string | null;
-  currentStep: Pick<LabStepV2, 'title' | 'instructions'> | null;
+  currentStep: Pick<LabStepFlat, 'title' | 'instructions'> | null;
   allStepsPassed: boolean;
 }
 
@@ -298,10 +298,10 @@ export class AiMentorService {
   ): Promise<MentorLabContext> {
     const proLab = await this.deps.repo.findProLabByLabId(labId);
     const parsed = parseLabSpec(proLab?.flagValues ?? null);
-    if (parsed.kind !== 'v2') {
+    if (parsed.kind !== 'v3') {
       return { labName, description, scenarioIntro: null, currentStep: null, allStepsPassed: false };
     }
-    const spec: LabSpecV2 = parsed.spec;
+    const spec: LabSpec = parsed.spec;
     const passed = await this.deps.repo.listLabActivity(userId, labId, ['LAB_STEP_PASSED']);
     const passedStepIds = new Set(
       passed.map((row) => row.details?.stepId).filter((stepId): stepId is string => typeof stepId === 'string'),

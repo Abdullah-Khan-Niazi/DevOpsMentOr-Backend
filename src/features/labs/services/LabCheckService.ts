@@ -1,7 +1,7 @@
 import { AppError, ERROR_CODES } from '../../../shared/errors';
 import { HTTP_STATUS } from '../../../shared/constants';
 import { logger } from '../../../shared/logger';
-import type { LabAnswerNormalize, LabNumericOp, LabStepCheck, LabStepExpect } from '../dto/lab-spec.dto';
+import type { LabAnswerNormalize, LabNumericOp, LabStep, LabStepCheck, LabStepExpect } from '../dto/lab-spec.dto';
 import type { ContainerOrchestrationAdapter } from '../adapters/container-orchestration.adapter';
 import { containerOrchestrationAdapter } from '../adapters/container-orchestration.adapter';
 
@@ -173,6 +173,25 @@ export class LabCheckService {
         throw environmentUnreachable();
       }
     }
+  }
+
+  /**
+   * `verifyBrokenFirst` (contract §3): runs every task-step check once and returns the ids
+   * of the steps whose check PASSED. A correctly broken environment returns `[]`.
+   * Orchestrator failures propagate as 503; nothing is recorded or logged with command text.
+   */
+  async findPassingChecks(instanceId: number, steps: Array<Pick<LabStep, 'id' | 'kind' | 'check'>>): Promise<string[]> {
+    const passing: string[] = [];
+    for (const step of steps) {
+      if (step.kind !== 'task' || !step.check) {
+        continue;
+      }
+      const outcome = await this.evaluate(instanceId, step.check);
+      if (outcome.passed) {
+        passing.push(step.id);
+      }
+    }
+    return passing;
   }
 
   /**
