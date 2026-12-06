@@ -14,6 +14,7 @@ import {
   createApiTokenSchema,
   disable2faSchema,
   forgotPasswordSchema,
+  loginHistoryQuerySchema,
   loginSchema,
   logoutAllSchema,
   logoutSchema,
@@ -222,6 +223,7 @@ authRoutes.get(
   '/login-history',
   authenticate,
   authorizePermissions(PERMISSIONS.AUTH_LOGIN_HISTORY_READ),
+  validateRequest(loginHistoryQuerySchema, 'query'),
   asyncHandler((req, res) => authController.getLoginHistory(req, res)),
 );
 
