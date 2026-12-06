@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like, ne, or } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import { organizations, teamMembers, teams, users } from '../../../app/database/schema';
 import { getSkipTake } from '../../../shared/utils';
@@ -38,7 +38,13 @@ export interface ITeamMemberRepository {
   deactivateOtherProfessors(classId: number, exceptUserId: number): Promise<void>;
   insertStudent(classId: number, userId: number): Promise<void>;
   withdraw(classId: number, userId: number): Promise<void>;
-  roster(classId: number, page: number, pageSize: number, showAll: boolean): Promise<RosterPage>;
+  roster(
+    classId: number,
+    page: number,
+    pageSize: number,
+    showAll: boolean,
+    search?: string,
+  ): Promise<RosterPage>;
   findActiveStudentClass(userId: number, classId?: number): Promise<ActiveStudentClassRow | null>;
   listActiveStudentClasses(userId: number): Promise<ActiveStudentClassRow[]>;
   listActiveStudentIds(classId: number): Promise<number[]>;
@@ -173,13 +179,27 @@ export class TeamMemberRepository implements ITeamMemberRepository {
       .where(and(eq(teamMembers.teamId, classId), eq(teamMembers.userId, userId)));
   }
 
-  async roster(classId: number, page: number, pageSize: number, showAll: boolean): Promise<RosterPage> {
+  async roster(
+    classId: number,
+    page: number,
+    pageSize: number,
+    showAll: boolean,
+    search?: string,
+  ): Promise<RosterPage> {
     const filters = [eq(teamMembers.teamId, classId), eq(teamMembers.role, 'member')];
     if (!showAll) {
       filters.push(eq(teamMembers.isActive, true));
     }
+    if (search) {
+      const term = `%${search}%`;
+      filters.push(or(like(users.fullName, term), like(users.email, term))!);
+    }
 
-    const totalRows = await db.select({ value: count() }).from(teamMembers).where(and(...filters));
+    const totalRows = await db
+      .select({ value: count() })
+      .from(teamMembers)
+      .innerJoin(users, eq(users.userId, teamMembers.userId))
+      .where(and(...filters));
     const total = totalRows[0]?.value ?? 0;
     const { skip, take } = getSkipTake(page, pageSize);
 

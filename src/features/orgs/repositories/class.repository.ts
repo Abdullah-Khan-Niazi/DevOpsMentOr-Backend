@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, or } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like, or } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import { teamMembers, teams, users } from '../../../app/database/schema';
 import { getSkipTake } from '../../../shared/utils';
@@ -47,6 +47,7 @@ export interface IClassRepository {
     page: number,
     pageSize: number,
     filter?: { userId: number; scope: 'professor' | 'student' },
+    search?: string,
   ): Promise<ClassPage>;
   update(
     classId: number,
@@ -142,8 +143,13 @@ export class ClassRepository implements IClassRepository {
     page: number,
     pageSize: number,
     filter?: { userId: number; scope: 'professor' | 'student' },
+    search?: string,
   ): Promise<ClassPage> {
     const filters = [eq(teams.organizationId, orgId)];
+    if (search) {
+      const term = `%${search}%`;
+      filters.push(or(like(teams.teamName, term), like(teams.slug, term))!);
+    }
 
     if (filter?.scope === 'professor') {
       const assignedRows = await db

@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, like, ne } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, like, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import {
   organizationMemberships,
@@ -14,6 +14,7 @@ import { getSkipTake } from '../../../shared/utils';
 import { sessionRepository } from '../../auth/repositories/session.repository';
 import type {
   AdminOrgListDto,
+  AdminOrgListFilters,
   OrgAdminDetailDto,
   OrganizationDto,
 } from '../dto/org.dto';
@@ -44,7 +45,7 @@ export interface IOrgRepository {
   }): Promise<number>;
   findBySlug(slug: string): Promise<OrgRow | null>;
   findById(orgId: number): Promise<OrgRow | null>;
-  listAdmin(page: number, pageSize: number, search: string | undefined): Promise<AdminOrgListDto>;
+  listAdmin(page: number, pageSize: number, filters?: AdminOrgListFilters): Promise<AdminOrgListDto>;
   getAdminDetail(orgId: number): Promise<OrgAdminDetailDto | null>;
   update(
     orgId: number,
@@ -124,20 +125,53 @@ export class OrgRepository implements IOrgRepository {
   async listAdmin(
     page: number,
     pageSize: number,
-    search: string | undefined,
+    filters: AdminOrgListFilters = {},
   ): Promise<AdminOrgListDto> {
-    const filters = search ? like(organizations.name, `%${search}%`) : undefined;
-    const totalRows = await db.select({ value: count() }).from(organizations).where(filters);
-    const total = totalRows[0]?.value ?? 0;
+    const conditions: SQL[] = [];
+    if (filters.search) {
+      const term = `%${filters.search}%`;
+      const match = or(like(organizations.name, term), like(organizations.slug, term));
+      if (match) conditions.push(match);
+    }
+    if (filters.industry) {
+      conditions.push(eq(organizations.industry, filters.industry));
+    }
+    if (filters.billing === 'with') {
+      conditions.push(sql`COALESCE(TRIM(${organizations.billingEmail}), '') <> ''`);
+    } else if (filters.billing === 'without') {
+      conditions.push(sql`COALESCE(TRIM(${organizations.billingEmail}), '') = ''`);
+    }
+    if (filters.createdWithinDays) {
+      const cutoff = new Date(Date.now() - filters.createdWithinDays * 86_400_000);
+      conditions.push(gte(organizations.createdAt, cutoff));
+    }
+    const where = conditions.length > 0 ? and(...conditions) : undefined;
+    const order =
+      filters.sort === 'oldest'
+        ? [asc(organizations.createdAt), asc(organizations.organizationId)]
+        : filters.sort === 'name_asc'
+          ? [asc(organizations.name)]
+          : filters.sort === 'name_desc'
+            ? [desc(organizations.name)]
+            : [desc(organizations.createdAt), desc(organizations.organizationId)];
     const { skip, take } = getSkipTake(page, pageSize);
 
-    const rows = await db
-      .select()
-      .from(organizations)
-      .where(filters)
-      .orderBy(desc(organizations.createdAt))
-      .limit(take)
-      .offset(skip);
+    const [totalRows, rows, industryRows] = await Promise.all([
+      db.select({ value: count() }).from(organizations).where(where),
+      db
+        .select()
+        .from(organizations)
+        .where(where)
+        .orderBy(...order)
+        .limit(take)
+        .offset(skip),
+      db
+        .selectDistinct({ industry: organizations.industry })
+        .from(organizations)
+        .where(isNotNull(organizations.industry))
+        .orderBy(asc(organizations.industry)),
+    ]);
+    const total = Number(totalRows[0]?.value ?? 0);
 
     return {
       data: rows.map(toDto),
@@ -145,6 +179,9 @@ export class OrgRepository implements IOrgRepository {
       page,
       pageSize,
       totalPages: Math.ceil(total / pageSize),
+      industries: industryRows
+        .map((row) => row.industry)
+        .filter((industry): industry is string => Boolean(industry && industry.trim())),
     };
   }
 
