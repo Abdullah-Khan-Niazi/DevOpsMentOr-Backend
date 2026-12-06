@@ -196,6 +196,14 @@ export interface LoginHistoryEntryDto {
   userAgent: string | null;
 }
 
+export interface LoginHistoryPageDto {
+  data: LoginHistoryEntryDto[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
 export interface TwoFactorSetupDto {
   secret: string;
   otpAuthUri: string;
