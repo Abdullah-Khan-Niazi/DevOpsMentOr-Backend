@@ -1285,6 +1285,36 @@ export const activityLogsRelations = relations(activityLogs, ({ one }) => ({
  * the SQL enum additionally carries `fortress` which is cybersecurity-domain
  * and unused in DevOps Mentor. `is_premium` feeds the F9 entitlement gate.
  */
+/**
+ * `lab_images` — toolchain container images a lab (or a terminal quiz question)
+ * can run. Rows are the only list the admin picks from; the Labs engine refuses
+ * any image reference that is not labelled as a DevOpsMentOr toolchain.
+ */
+export const labImages = mysqlTable(
+  'lab_images',
+  {
+    imageId: int('image_id').autoincrement().primaryKey(),
+    name: varchar('name', { length: 100 }).notNull(),
+    reference: varchar('reference', { length: 255 }).notNull(),
+    toolchain: varchar('toolchain', { length: 50 }).notNull(),
+    description: text('description'),
+    shellUser: mysqlEnum('shell_user', ['student', 'root']).notNull().default('student'),
+    /** Web ports the image serves (e.g. Jenkins 8080), shown as Browser tabs: `[{ port, label }]`. */
+    exposedPorts: json('exposed_ports').$type<{ port: number; label: string }[]>(),
+    /** Needs the sysbox-runc runtime (real Docker / Kubernetes inside the lab). */
+    requiresSysbox: boolean('requires_sysbox').notNull().default(false),
+    defaultCpu: int('default_cpu').notNull().default(1),
+    defaultRamMb: int('default_ram_mb').notNull().default(1024),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow().onUpdateNow(),
+  },
+  (table) => [
+    uniqueIndex('lab_images_name_key').on(table.name),
+    uniqueIndex('lab_images_reference_key').on(table.reference),
+  ],
+);
+
 export const labs = mysqlTable(
   'labs',
   {
@@ -1301,6 +1331,13 @@ export const labs = mysqlTable(
     isPremium: boolean('is_premium').notNull().default(false),
     estimatedHours: int('estimated_hours').notNull().default(0),
     networkDiagramUrl: varchar('network_diagram_url', { length: 255 }),
+    /** Toolchain image the lab runs; null = not runnable yet. */
+    imageId: int('image_id').references(() => labImages.imageId, { onDelete: 'set null' }),
+    /** Per-lab overrides of the image defaults; null = use the image default. */
+    cpuCores: int('cpu_cores'),
+    ramMb: int('ram_mb'),
+    /** Learner-facing walkthrough (markdown); null/empty = no Walkthrough tab. */
+    walkthroughMd: longtext('walkthrough_md'),
     createdAt: timestamp('created_at').notNull().defaultNow(),
     updatedAt: timestamp('updated_at').notNull().defaultNow().onUpdateNow(),
   },
@@ -1308,6 +1345,34 @@ export const labs = mysqlTable(
     uniqueIndex('labs_lab_name_key').on(table.labName),
     uniqueIndex('labs_slug_key').on(table.slug),
     index('idx_labs_difficulty').on(table.difficultyId),
+    index('idx_labs_image').on(table.imageId),
+  ],
+);
+
+/**
+ * `content_resources` — attaches a stored file (an R2 object row in `files`) to a
+ * course, module or lab exactly once. Decks: a course deck is the combined deck, a
+ * module deck the granular one; a lab inherits the nearest deck (lab > module > course).
+ * `owner_id` is polymorphic (no FK); services delete rows with their owner.
+ */
+export const contentResources = mysqlTable(
+  'content_resources',
+  {
+    resourceId: int('resource_id').autoincrement().primaryKey(),
+    ownerType: mysqlEnum('owner_type', ['course', 'module', 'lab']).notNull(),
+    ownerId: int('owner_id').notNull(),
+    fileId: int('file_id')
+      .notNull()
+      .references(() => files.fileId, { onDelete: 'cascade' }),
+    role: mysqlEnum('role', ['deck', 'video', 'attachment']).notNull(),
+    title: varchar('title', { length: 255 }),
+    sortOrder: int('sort_order').notNull().default(0),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('content_resources_owner_file_key').on(table.ownerType, table.ownerId, table.fileId),
+    index('idx_content_resources_owner').on(table.ownerType, table.ownerId, table.role),
+    index('idx_content_resources_file').on(table.fileId),
   ],
 );
 

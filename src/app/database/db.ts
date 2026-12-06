@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import { env } from '../config';
 import { logger } from '../../shared/logger';
+import { dbMetrics, instrumentMysqlPool, isObservabilityActive } from '../../shared/observability';
 import * as schema from './schema';
 
 const globalForDb = globalThis as unknown as {
@@ -43,6 +44,10 @@ export const pool =
 if (env.NODE_ENV !== 'production') {
   globalForDb.pool = pool;
 }
+
+// Times every query (pool + transaction connections) for the observability
+// dashboard; recording is a no-op until the server starts the flusher.
+instrumentMysqlPool(pool, () => (isObservabilityActive() ? dbMetrics : null));
 
 export const db = drizzle(pool, { schema,mode:'default' });
 
