@@ -32,55 +32,6 @@ const outboundBaseUrlSchema = z
     { message: 'Must be empty or an absolute http(s) URL without credentials.' },
   );
 
-/**
- * OAuth redirect allowlist (contracts 11.6): comma-separated absolute http(s)
- * URLs. Each entry must match `redirectUri` exactly; the wildcard is refused.
- */
-const oauthRedirectUrisSchema = z
-  .string()
-  .optional()
-  .refine(
-    (v) => {
-      if (v === undefined || v.trim() === '') return true;
-      const entries = v
-        .split(',')
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0);
-      if (entries.length === 0) return false;
-      return entries.every((entry) => {
-        if (entry === '*' || entry.includes('*')) return false;
-        try {
-          const url = new URL(entry);
-          return /^https?:$/.test(url.protocol) && url.username === '' && url.password === '';
-        } catch {
-          return false;
-        }
-      });
-    },
-    { message: 'Must be a comma list of absolute http(s) URLs without wildcards.' },
-  );
-
-function deriveOAuthRedirectUris(frontendUrl: string, corsOrigin: string): string[] {
-  const origins = new Set<string>();
-  const candidates = [frontendUrl, ...corsOrigin.split(',').map((item) => item.trim())];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    try {
-      const url = new URL(candidate);
-      if (/^https?:$/.test(url.protocol) && url.username === '' && url.password === '') {
-        origins.add(url.origin);
-      }
-    } catch {
-      // Ignore malformed origin strings; validated URLs still supply redirect URIs.
-    }
-  }
-  const derived: string[] = [];
-  for (const origin of origins) {
-    derived.push(`${origin}/api/auth/callback/google`, `${origin}/api/auth/callback/github`);
-  }
-  return derived;
-}
-
 function isSameOriginUrl(a: string, b: string): boolean {
   try {
     return new URL(a).origin === new URL(b).origin;
@@ -88,28 +39,6 @@ function isSameOriginUrl(a: string, b: string): boolean {
     return true;
   }
 }
-
-/**
- * Slides public base URL (contracts 11.2): empty disables slides, otherwise an
- * absolute http(s) URL without a trailing slash. Fixed by the deployment.
- */
-const slidesPublicBaseUrlSchema = z
-  .string()
-  .trim()
-  .default('http://localhost:5050/assets')
-  .refine(
-    (v) => {
-      if (v === '') return true;
-      if (v.endsWith('/')) return false;
-      try {
-        const url = new URL(v);
-        return /^https?:$/.test(url.protocol) && url.username === '' && url.password === '';
-      } catch {
-        return false;
-      }
-    },
-    { message: 'Must be empty or an absolute http(s) URL without a trailing slash.' },
-  );
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -154,10 +83,6 @@ const envSchema = z.object({
   ),
   /** Auth cookie `Domain` attribute; empty leaves the cookie host-only. */
   AUTH_COOKIE_DOMAIN: z.string().default(''),
-  /** Exact-match allowlist for OAuth `redirectUri` (contracts 11.6); derived from FRONTEND_URL/CORS_ORIGIN when unset. */
-  OAUTH_REDIRECT_URIS: oauthRedirectUrisSchema,
-  /** Public base for lab slides (contracts 11.2); empty disables slides. */
-  SLIDES_PUBLIC_BASE_URL: slidesPublicBaseUrlSchema,
 
   OTP_TTL_MINUTES: z.coerce.number().int().positive().default(15),
   /**
@@ -195,8 +120,7 @@ const envSchema = z.object({
   CONTAINER_ORCHESTRATION_API_URL: outboundBaseUrlSchema,
   /** Optional bearer key sent to the container orchestration API when set. */
   CONTAINER_ORCHESTRATION_API_KEY: z.string().default(''),
-  /** Cloudflare R2 (course slide decks). All empty disables slides (503 SLIDES_UNAVAILABLE). */
-  R2_ACCOUNT_ID: z.string().default(''),
+  /** Cloudflare R2 (course decks, videos, attachments). All empty disables R2 (503 SLIDES_UNAVAILABLE). */
   R2_ENDPOINT: z.string().url().or(z.literal('')).default(''),
   R2_ACCESS_KEY_ID: z.string().default(''),
   R2_SECRET_ACCESS_KEY: z.string().default(''),
@@ -234,9 +158,12 @@ const envSchema = z.object({
   STRIPE_PRICE_ID_ENTERPRISE_ANNUAL: z.string().default(''),
   STRIPE_PRICE_ID_STUDENT_MONTHLY: z.string().default(''),
   STRIPE_PRICE_ID_STUDENT_ANNUAL: z.string().default(''),
-  STRIPE_CURRENCY: z.string().length(3).default('usd'),
   // Billing cycle resolution for `subscriptions.end_date` (invariant 12).
   SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_HOURS: z.coerce.number().int().positive().default(24),
+
+  // ─── In-house observability ──────────────────────────────────────────────
+  /** DB queries at or above this duration (ms) enter the slow-query list. */
+  OBSERVABILITY_SLOW_QUERY_MS: z.coerce.number().int().positive().default(200),
 }).transform((values) => {
   const baseSecure = values.AUTH_COOKIE_SECURE ?? values.NODE_ENV === 'production';
   const resolvedSameSite: 'strict' | 'lax' | 'none' =
@@ -246,22 +173,12 @@ const envSchema = z.object({
         : 'strict'
       : values.AUTH_COOKIE_SAME_SITE;
   const resolvedSecure = resolvedSameSite === 'none' ? true : baseSecure;
-  const explicitOAuthUris = (values.OAUTH_REDIRECT_URIS ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-  const resolvedOAuthUris =
-    explicitOAuthUris.length > 0
-      ? explicitOAuthUris
-      : deriveOAuthRedirectUris(values.FRONTEND_URL, values.CORS_ORIGIN);
-
   return {
     ...values,
     TRUST_PROXY: values.TRUST_PROXY ?? (values.NODE_ENV === 'production' ? 1 : 0),
     // Secure cookies by default in production only (and always required for SameSite=None).
     AUTH_COOKIE_SECURE: resolvedSecure,
     AUTH_COOKIE_SAME_SITE: resolvedSameSite,
-    OAUTH_REDIRECT_URIS: resolvedOAuthUris,
   };
 });
 

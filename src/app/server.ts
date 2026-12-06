@@ -6,6 +6,7 @@ import { connectRedis, disconnectRedis } from './cache/redis';
 import { labTtlMonitorJob } from '../features/labs';
 import { leaderboardComputationJob } from '../features/gamification';
 import { subscriptionExpiryJob } from '../features/billing';
+import { startObservability, stopObservability } from '../shared/observability';
 
 export async function startServer(): Promise<void> {
   await connectDatabase();
@@ -18,6 +19,7 @@ export async function startServer(): Promise<void> {
     logger.info(`Swagger docs: http://localhost:${env.PORT}/api-docs`);
   });
 
+  startObservability();
   labTtlMonitorJob.start();
   leaderboardComputationJob.start();
   subscriptionExpiryJob.start();
@@ -29,6 +31,7 @@ export async function startServer(): Promise<void> {
     subscriptionExpiryJob.stop();
     server.close(() => {
       void (async () => {
+        await stopObservability().catch(() => undefined);
         await disconnectRedis();
         await disconnectDatabase();
         process.exit(0);

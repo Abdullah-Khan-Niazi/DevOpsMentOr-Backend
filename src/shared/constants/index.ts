@@ -166,6 +166,7 @@ export const AUDIT_ACTIONS = {
   PUBLISH_ANNOUNCEMENT: 'publish_announcement',
   CREATE_EVENT: 'create_event',
   UPDATE_EVENT: 'update_event',
+  DELETE_EVENT: 'delete_event',
   APPROVE_REVIEW: 'approve_review',
   DELETE_REVIEW: 'delete_review',
   PIN_COMMENT: 'pin_comment',
