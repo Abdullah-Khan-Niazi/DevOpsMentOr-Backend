@@ -1,13 +1,17 @@
 import { z } from 'zod';
-import type { LabSpecIssue, LabSpecV2, ParsedLabSpec } from '../dto/lab-spec.dto';
+import type { LabSpec, LabSpecIssue, LabSpecV3, LabStepFlat, ParsedLabSpec } from '../dto/lab-spec.dto';
 import { CONTENT_DEFAULTS } from '../../gamification/config/content-defaults';
 
 /**
- * Zod contract for the lab step spec v2 stored in `pro_labs.flag_values`
- * (contracts §2.2). Admin input and seed files are parsed with the same
+ * Zod contract for the lab spec v3 (tasks -> steps) stored in `pro_labs.flag_values`
+ * (contract §3). Admin input and seed files are parsed with the same
  * schemas: unknown keys are rejected (`strict`), every string is bounded and
  * defaults are applied, so a stored spec always has the full shape.
  */
+
+const MAX_TASKS = 20;
+const MAX_STEPS_PER_TASK = 20;
+const MAX_STEPS_PER_LAB = 100;
 
 const STEP_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -164,29 +168,62 @@ export const labStepSchema = z
     guessPenalty: step.guessPenalty ?? (step.kind === 'question' ? CONTENT_DEFAULTS.labGuessPenalty : 0),
   }));
 
-export const labSpecV2Schema = z
+export const labTaskSchema = z
   .object({
-    version: z.literal(2),
+    id: stepIdSchema,
+    title: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .refine((v) => !/[\r\n]/.test(v), 'Titles must be one line.'),
+    instructions: z.string().trim().max(20000).default(''),
+    steps: z.array(labStepSchema).min(1).max(MAX_STEPS_PER_TASK),
+  })
+  .strict();
+
+export const labSpecV3Schema = z
+  .object({
+    version: z.literal(3),
     mode: z.enum(['guided', 'break_fix']),
     scenario: z
       .object({
         intro: z.string().trim().max(20000).default(''),
         setup: z.array(shellCommand(4000)).max(20).default([]),
+        verifyBrokenFirst: z.boolean().default(false),
       })
       .strict(),
     completionBonus: z.number().int().min(0).max(10000).default(CONTENT_DEFAULTS.labCompletionBonus),
-    steps: z.array(labStepSchema).min(1).max(50),
+    tasks: z.array(labTaskSchema).min(1).max(MAX_TASKS),
   })
   .strict()
   .superRefine((spec, ctx) => {
-    const ids = spec.steps.map((s) => s.id);
-    if (new Set(ids).size !== ids.length) {
-      ctx.addIssue({ code: 'custom', path: ['steps'], message: 'Step ids must be unique.' });
+    const taskIds = spec.tasks.map((task) => task.id);
+    if (new Set(taskIds).size !== taskIds.length) {
+      ctx.addIssue({ code: 'custom', path: ['tasks'], message: 'Task ids must be unique.' });
+    }
+    const stepIds = spec.tasks.flatMap((task) => task.steps.map((step) => step.id));
+    if (new Set(stepIds).size !== stepIds.length) {
+      ctx.addIssue({ code: 'custom', path: ['tasks'], message: 'Step ids must be unique across the lab.' });
+    }
+    if (stepIds.length > MAX_STEPS_PER_LAB) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['tasks'],
+        message: `A lab can have at most ${MAX_STEPS_PER_LAB} steps in total.`,
+      });
+    }
+    if (spec.scenario.verifyBrokenFirst && spec.mode !== 'break_fix') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['scenario', 'verifyBrokenFirst'],
+        message: 'verifyBrokenFirst only applies to break_fix labs.',
+      });
     }
   });
 
 /** What an admin/seed may send (defaults not yet applied). */
-export type LabSpecV2Input = z.input<typeof labSpecV2Schema>;
+export type LabSpecV3Input = z.input<typeof labSpecV3Schema>;
 export type LabStepCheckInput = z.input<typeof labStepCheckSchema>;
 
 /** Flattens zod issues to `{ path, message }` (path joined with "."). */
@@ -197,6 +234,27 @@ export function toLabSpecIssues(error: z.ZodError): LabSpecIssue[] {
   }));
 }
 
+/** Derives the flat step list (each step with its `taskId`) from the stored tasks. */
+export function flattenSteps(spec: LabSpecV3): LabStepFlat[] {
+  return spec.tasks.flatMap((task) => task.steps.map((step) => ({ ...step, taskId: task.id })));
+}
+
+/** Stored spec plus the derived flat `steps`. */
+export function resolveLabSpec(spec: LabSpecV3): LabSpec {
+  return { ...spec, steps: flattenSteps(spec) };
+}
+
+/** The stored shape (no derived `steps`) of a resolved spec, e.g. for the admin editor. */
+export function toStoredSpec(spec: LabSpec): LabSpecV3 {
+  return {
+    version: spec.version,
+    mode: spec.mode,
+    scenario: spec.scenario,
+    completionBonus: spec.completionBonus,
+    tasks: spec.tasks,
+  };
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -205,9 +263,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Runtime reader for `pro_labs.flag_values`. Never throws.
  *
  * - null / undefined / `{}` -> `missing`
- * - object with `version === 2` -> validated: `v2` (defaults applied) or `invalid`
- * - object whose values are all strings -> `legacy` (old checkpoint -> assertion map)
- * - anything else -> `invalid`
+ * - object with `version === 3` -> validated: `v3` (defaults applied, flat `steps` derived) or `invalid`
+ * - anything else (including pre-v3 specs) -> `invalid`
  *
  * A JSON string (double-encoded column value) is decoded once before reading.
  */
@@ -230,35 +287,44 @@ export function parseLabSpec(raw: unknown): ParsedLabSpec {
   if (Object.keys(value).length === 0) {
     return { kind: 'missing' };
   }
-
-  if ('version' in value) {
-    if (value.version !== 2) {
-      return {
-        kind: 'invalid',
-        issues: [{ path: 'version', message: 'Unsupported spec version; expected 2.' }],
-      };
-    }
-    const result = labSpecV2Schema.safeParse(value);
-    if (!result.success) {
-      return { kind: 'invalid', issues: toLabSpecIssues(result.error) };
-    }
-    const spec: LabSpecV2 = result.data;
-    return { kind: 'v2', spec };
+  if (value.version !== 3) {
+    return {
+      kind: 'invalid',
+      issues: [{ path: 'version', message: 'Unsupported spec version; expected 3.' }],
+    };
   }
-
-  if (Object.values(value).every((v) => typeof v === 'string')) {
-    return { kind: 'legacy' };
+  const result = labSpecV3Schema.safeParse(value);
+  if (!result.success) {
+    return { kind: 'invalid', issues: toLabSpecIssues(result.error) };
   }
-  return { kind: 'invalid', issues: [{ path: '', message: 'Stored spec has an unknown shape.' }] };
+  return { kind: 'v3', spec: resolveLabSpec(result.data) };
+}
+
+/**
+ * The single readiness definition (contract §6.3): the stored spec is a valid
+ * v3 spec AND an image is set AND that image is active. Used to activate a lab,
+ * to attach it to a module item and to publish that item.
+ */
+export function isLabReady(input: {
+  flagValues: unknown;
+  imageId: number | null;
+  imageIsActive: boolean | null;
+}): boolean {
+  return (
+    input.imageId !== null &&
+    input.imageIsActive === true &&
+    parseLabSpec(input.flagValues).kind === 'v3'
+  );
 }
 
 /**
  * Non-blocking authoring warnings returned by admin validate/save. The spec
  * is valid either way; these flag likely mistakes.
  */
-export function lintLabSpec(spec: LabSpecV2): string[] {
+export function lintLabSpec(spec: LabSpecV3): string[] {
   const warnings: string[] = [];
-  for (const step of spec.steps) {
+  const steps = flattenSteps(spec);
+  for (const step of steps) {
     if (step.hints.length === 0) {
       warnings.push(`Step ${step.id} has no hints`);
     }
@@ -269,7 +335,10 @@ export function lintLabSpec(spec: LabSpecV2): string[] {
       warnings.push(`Step ${step.id} has a wrong-answer or guess penalty but is a task step`);
     }
   }
-  const totalPoints = spec.steps.reduce((sum, step) => sum + step.points, 0);
+  if (spec.scenario.verifyBrokenFirst && !steps.some((step) => step.kind === 'task')) {
+    warnings.push('verifyBrokenFirst has no task checks to verify');
+  }
+  const totalPoints = steps.reduce((sum, step) => sum + step.points, 0);
   if (totalPoints === 0) {
     warnings.push('Total points is 0');
   }
