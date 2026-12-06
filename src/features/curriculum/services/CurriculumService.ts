@@ -1,21 +1,16 @@
-import { env } from '../../../app/config';
 import { ERROR_CODES, ForbiddenError, NotFoundError } from '../../../shared/errors';
 import { courseAccessService, type CourseAccessService } from '../../orgs/services/course-access.service';
 import type { OrgActor } from '../../orgs/dto/org.dto';
+import type { CourseLearnerResourcesDto } from '../../content/dto/content.dto';
 import {
-  SLIDES_KEY_RE,
-  SLIDES_URL_TTL_SECONDS,
-  isR2Configured,
-  listR2ObjectsByPrefix,
-  presignR2Object,
-} from '../../labs/services/SlidesService';
+  contentResourceService,
+  type ContentResourceService,
+} from '../../content/services/content-resource.service';
+import type { LabSpecStatus } from '../../labs/dto/labs.dto';
 import { parseLabSpec } from '../../labs/validators/lab-spec.validator';
 import type {
   CourseDto,
-  CourseResourceFileDto,
-  CourseResourcesDto,
   CourseSnapshot,
-  CourseWalkthroughResourceDto,
   LearnerCourseDetailDto,
   LessonSnapshot,
   LessonDto,
@@ -38,10 +33,11 @@ import {
 export interface CurriculumServiceDeps {
   repo: typeof curriculumRepository;
   access: Pick<CourseAccessService, 'getCourseAccess'>;
+  content: Pick<ContentResourceService, 'moduleDeckUrls' | 'listCourseLearnerResources'>;
 }
 
 function defaultDeps(): CurriculumServiceDeps {
-  return { repo: curriculumRepository, access: courseAccessService };
+  return { repo: curriculumRepository, access: courseAccessService, content: contentResourceService };
 }
 
 /** Published course with its learner-visible module and item counts (`GET /curriculum/courses`). */
@@ -88,19 +84,21 @@ export class CurriculumService {
       throw courseNotFound();
     }
     const modules = await this.deps.repo.listModules(courseId, { publishedOnly: true });
+    const deckUrls = await this.deps.content.moduleDeckUrls(modules.map((row) => row.moduleId));
     const access = await this.deps.access.getCourseAccess(actor, courseId);
     return {
       course: toCourseDto(course),
-      modules: modules.map((row) => toModuleDto(row)),
+      modules: modules.map((row) => toModuleDto(row, deckUrls.get(row.moduleId) ?? null)),
       access,
     };
   }
 
   /**
-   * Course resources (`GET /curriculum/courses/:courseId/resources`): R2 slide deck,
-   * downloadable R2 resource files under the course prefix, and published lab walkthroughs.
+   * Course resources (`GET /curriculum/courses/:courseId/resources`): the course deck, module
+   * decks, videos and attachments attached in content resources, de-duplicated by file, with
+   * presigned URLs. Learners need course access.
    */
-  async getCourseResources(actor: OrgActor, courseId: number): Promise<CourseResourcesDto> {
+  async getCourseResources(actor: OrgActor, courseId: number): Promise<CourseLearnerResourcesDto> {
     const course = await this.findPublishedCourse(courseId);
     if (!course) {
       throw courseNotFound();
@@ -113,88 +111,7 @@ export class CurriculumService {
         { code: ERROR_CODES.COURSE_ACCESS_DENIED, reason: access.reason, message },
       ]);
     }
-
-    const r2Ready = isR2Configured();
-    const expiresAt = new Date(Date.now() + SLIDES_URL_TTL_SECONDS * 1000).toISOString();
-    let slides: CourseResourceFileDto | null = null;
-    const seenKeys = new Set<string>();
-
-    const primarySlidesKey = course.videoTrailerUrl;
-    if (r2Ready && primarySlidesKey && SLIDES_KEY_RE.test(primarySlidesKey)) {
-      try {
-        const [url, downloadUrl] = await Promise.all([
-          presignR2Object(primarySlidesKey, SLIDES_URL_TTL_SECONDS, 'inline', 'application/pdf'),
-          presignR2Object(primarySlidesKey, SLIDES_URL_TTL_SECONDS, 'attachment', 'application/pdf'),
-        ]);
-        const fileName = primarySlidesKey.split('/').pop() ?? `${course.slug}-slides.pdf`;
-        slides = {
-          id: `slides:${primarySlidesKey}`,
-          title: `${course.title} Slides`,
-          kind: 'slides',
-          fileName,
-          url,
-          downloadUrl,
-          expiresAt,
-        };
-        seenKeys.add(primarySlidesKey);
-      } catch {
-        slides = null;
-      }
-    }
-
-    const files: CourseResourceFileDto[] = [];
-    if (r2Ready && course.slug) {
-      const [resourceObjects, slideObjects] = await Promise.all([
-        listR2ObjectsByPrefix(`Resources/${course.slug}/`),
-        listR2ObjectsByPrefix(`Slides/${course.slug}/`),
-      ]);
-      for (const entry of [...resourceObjects, ...slideObjects]) {
-        if (seenKeys.has(entry.key)) continue;
-        seenKeys.add(entry.key);
-        try {
-          const isPdf = entry.fileName.toLowerCase().endsWith('.pdf');
-          const contentType = isPdf ? 'application/pdf' : undefined;
-          const [url, downloadUrl] = await Promise.all([
-            presignR2Object(entry.key, SLIDES_URL_TTL_SECONDS, 'inline', contentType),
-            presignR2Object(entry.key, SLIDES_URL_TTL_SECONDS, 'attachment', contentType),
-          ]);
-          files.push({
-            id: entry.key,
-            title: humanizeResourceTitle(entry.fileName),
-            kind: entry.key.startsWith('Slides/') ? 'slides' : 'resource',
-            fileName: entry.fileName,
-            url,
-            downloadUrl,
-            expiresAt,
-          });
-        } catch {
-          // Skip unpresignable objects without failing the course resource response
-        }
-      }
-    }
-
-    const modules = await this.deps.repo.listModules(courseId, { publishedOnly: true });
-    const moduleItems = await Promise.all(
-      modules.map((mod) => this.deps.repo.listItemsByModule(mod.moduleId, { publishedOnly: true })),
-    );
-    const walkthroughs: CourseWalkthroughResourceDto[] = [];
-    const seenLabs = new Set<number>();
-    modules.forEach((mod, index) => {
-      for (const item of moduleItems[index] ?? []) {
-        if (item.kind !== 'lab' || !item.lab || !isLearnerVisibleItem(item)) continue;
-        if (seenLabs.has(item.lab.labId)) continue;
-        seenLabs.add(item.lab.labId);
-        walkthroughs.push({
-          labId: item.lab.labId,
-          moduleId: mod.moduleId,
-          moduleTitle: mod.title,
-          slug: item.lab.slug,
-          title: item.title || item.lab.labName,
-        });
-      }
-    });
-
-    return { courseId, slides, files, walkthroughs };
+    return this.deps.content.listCourseLearnerResources(courseId);
   }
 
   /** Published modules of a published course, in module order (`GET /curriculum/courses/:courseId/modules`). */
@@ -204,7 +121,8 @@ export class CurriculumService {
       throw courseNotFound();
     }
     const rows = await this.deps.repo.listModules(courseId, { publishedOnly: true });
-    return rows.map((row) => toModuleDto(row));
+    const deckUrls = await this.deps.content.moduleDeckUrls(rows.map((row) => row.moduleId));
+    return rows.map((row) => toModuleDto(row, deckUrls.get(row.moduleId) ?? null));
   }
 
   /** Single published module (`GET /curriculum/modules/:moduleId`). */
@@ -213,7 +131,8 @@ export class CurriculumService {
     if (!module) {
       throw moduleNotFound();
     }
-    return toModuleDto(module);
+    const deckUrls = await this.deps.content.moduleDeckUrls([module.moduleId]);
+    return toModuleDto(module, deckUrls.get(module.moduleId) ?? null);
   }
 
   /** Learner-visible items of a published module in order (`GET /curriculum/modules/:moduleId/items`). */
@@ -255,7 +174,8 @@ export class CurriculumService {
       throw lessonNotFound();
     }
     const tags = await this.deps.repo.listLessonTags(lessonId);
-    return toLessonDto(row, module, tags);
+    const deckUrls = await this.deps.content.moduleDeckUrls([module.moduleId]);
+    return toLessonDto(row, module, tags, deckUrls.get(module.moduleId) ?? null);
   }
 
   /* ── §02 consumable snapshots (F5/F6/F7/F9 integration hooks) ───────── */
@@ -373,27 +293,15 @@ function isLearnerVisibleItem(item: ModuleItemRow): boolean {
   return true;
 }
 
-/**
- * Module deck URL (C§11.2): `${SLIDES_PUBLIC_BASE_URL}/slides/<moduleSlug>.pdf`.
- * Null when slides are disabled (empty base URL) or the module has no slug.
- */
-export function moduleSlidesUrl(moduleSlug: string | null): string | null {
-  const base = env.SLIDES_PUBLIC_BASE_URL;
-  if (!base || !moduleSlug) {
-    return null;
-  }
-  return `${base}/slides/${moduleSlug}.pdf`;
-}
-
 /** Lab spec status and step count read from `pro_labs.flag_values` (never throws). */
 export function labSpecStatusOf(flagValues: unknown): {
-  specStatus: 'v2' | 'legacy' | 'missing' | 'invalid';
+  specStatus: LabSpecStatus;
   stepCount: number;
 } {
   const parsed = parseLabSpec(flagValues);
   return {
     specStatus: parsed.kind,
-    stepCount: parsed.kind === 'v2' ? parsed.spec.steps.length : 0,
+    stepCount: parsed.kind === 'v3' ? parsed.spec.steps.length : 0,
   };
 }
 
@@ -432,7 +340,12 @@ export function toModuleItemDto(row: ModuleItemRow): ModuleItemDto {
 }
 
 /** Field-by-field lesson item mapping (lab and quiz items carry no content of their own). */
-export function toLessonDto(row: LessonRow, module: ModuleRow, tags: TagDto[]): LessonDto {
+export function toLessonDto(
+  row: LessonRow,
+  module: ModuleRow,
+  tags: TagDto[],
+  slidesUrl: string | null = null,
+): LessonDto {
   const kind = row.contentType === 'lab' ? 'lab' : row.contentType === 'quiz' ? 'quiz' : 'lesson';
   return {
     lessonId: row.lessonId,
@@ -441,7 +354,7 @@ export function toLessonDto(row: LessonRow, module: ModuleRow, tags: TagDto[]): 
     title: row.title,
     slug: row.slug,
     moduleSlug: module.slug,
-    slidesUrl: moduleSlidesUrl(module.slug),
+    slidesUrl,
     kind,
     labId: kind === 'lab' ? row.labId : null,
     quizId: kind === 'quiz' ? row.quizId : null,
@@ -485,13 +398,7 @@ export function toCourseDto(course: CourseRow): CourseDto {
   };
 }
 
-function humanizeResourceTitle(fileName: string): string {
-  const withoutExt = fileName.replace(/\.[A-Za-z0-9]+$/, '');
-  const clean = withoutExt.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return clean || fileName;
-}
-
-export function toModuleDto(row: ModuleRow): ModuleDto {
+export function toModuleDto(row: ModuleRow, slidesUrl: string | null = null): ModuleDto {
   return {
     moduleId: row.moduleId,
     courseId: row.courseId,
@@ -502,7 +409,7 @@ export function toModuleDto(row: ModuleRow): ModuleDto {
     estimatedMinutes: row.estimatedMinutes,
     lessonCount: row.lessonCount,
     isPublished: row.isPublished,
-    slidesUrl: moduleSlidesUrl(row.slug),
+    slidesUrl,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };

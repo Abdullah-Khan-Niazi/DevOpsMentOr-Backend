@@ -9,6 +9,7 @@ import {
 } from '../../../shared/errors';
 import { auditLogService } from '../../admin/services/audit-log.service';
 import { labsRepository } from '../../labs/repositories/labs.repository';
+import { isLabReady } from '../../labs/validators/lab-spec.validator';
 import type { AdminModuleItemDto, CurriculumActor } from '../dto/curriculum.dto';
 import {
   curriculumRepository,
@@ -64,6 +65,13 @@ export class ModuleItemService {
       const lab = await this.deps.labs.findLabById(body.labId);
       if (!lab) {
         throw new NotFoundError('Lab not found.', [{ code: ERROR_CODES.LAB_NOT_FOUND }]);
+      }
+      const proLab = await this.deps.labs.findProLabByLabId(lab.labId);
+      if (!isLabReady({ flagValues: proLab?.flagValues ?? null, imageId: lab.imageId, imageIsActive: lab.imageIsActive })) {
+        throw new ConflictError(
+          'The lab is not ready: it needs a valid spec and an active image before it can be attached to a module.',
+          [{ code: ERROR_CODES.LAB_NOT_READY }],
+        );
       }
       labId = lab.labId;
       labName = lab.labName;
@@ -225,7 +233,7 @@ export class ModuleItemService {
 
   /**
    * Publishes or unpublishes an item. Publishing requires a published module
-   * (409 `PUBLISH_PARENT_FIRST`), a lab item with an active lab and a v2 spec
+   * (409 `PUBLISH_PARENT_FIRST`), a lab item with an active, ready lab (`isLabReady`)
    * (409 `LAB_NOT_READY`), or a quiz item with at least one active question
    * (409 `QUIZ_EMPTY`). A quiz item flips its quiz in the same transaction.
    */
@@ -250,10 +258,10 @@ export class ModuleItemService {
         if (item.kind === 'lab') {
           const ready = item.lab !== null
             && item.lab.isActive
-            && labSpecStatusOf(item.lab.flagValues).specStatus === 'v2';
+            && isLabReady(item.lab);
           if (!ready) {
             throw new ConflictError(
-              'The lab must be active and have a valid v2 spec before it can be published.',
+              'The lab must be active and ready (valid spec, active image) before it can be published.',
               [{ code: ERROR_CODES.LAB_NOT_READY }],
             );
           }
@@ -325,6 +333,11 @@ export class ModuleItemService {
           ...base.lab,
           isActive: row.lab.isActive,
           specStatus: labSpecStatusOf(row.lab.flagValues).specStatus,
+          ready: isLabReady({
+            flagValues: row.lab.flagValues,
+            imageId: row.lab.imageId,
+            imageIsActive: row.lab.imageIsActive,
+          }),
         }
         : null,
       quiz: row.quiz && base.quiz

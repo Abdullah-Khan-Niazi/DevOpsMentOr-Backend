@@ -8,7 +8,8 @@ import {
 } from '../../../shared/errors';
 import { logger } from '../../../shared/logger';
 import { auditLogService } from '../../admin/services/audit-log.service';
-import { parseLabSpec } from '../../labs/validators/lab-spec.validator';
+import { deleteResourcesForOwner } from '../../content/services/content-resource.service';
+import { isLabReady, parseLabSpec } from '../../labs/validators/lab-spec.validator';
 import type {
   AdminCourseListItemDto,
   AdminModuleItemDto,
@@ -97,9 +98,10 @@ function toAdminLabItem(lab: NonNullable<ModuleItemRow['lab']>): NonNullable<Adm
     difficultyName: lab.difficultyName,
     estimatedHours: lab.estimatedHours,
     isPremium: lab.isPremium,
-    stepCount: parsed.kind === 'v2' ? parsed.spec.steps.length : 0,
+    stepCount: parsed.kind === 'v3' ? parsed.spec.steps.length : 0,
     isActive: lab.isActive,
     specStatus: parsed.kind,
+    ready: isLabReady({ flagValues: lab.flagValues, imageId: lab.imageId, imageIsActive: lab.imageIsActive }),
   };
 }
 
@@ -334,6 +336,7 @@ export class AdminCurriculumService {
         );
       }
       await this.deps.repo.deleteCourseTrackContent(courseId, tx);
+      await deleteResourcesForOwner('course', courseId, tx);
       await this.deps.repo.deleteCourse(courseId, tx);
     });
     crashAudit(this.deps.audit, actor, AUDIT_ACTIONS.DELETE_COURSE, 'academy_courses', courseId, null);
@@ -503,6 +506,7 @@ export class AdminCurriculumService {
           [{ code: ERROR_CODES.MODULE_HAS_LEARNER_DATA }],
         );
       }
+      await deleteResourcesForOwner('module', moduleId, tx);
       await this.deps.repo.deleteModule(moduleId, tx);
       await this.compactModuleOrders(module.courseId, tx);
       await curriculumSlugService.recomputeCourse(tx, module.courseId);
