@@ -30,6 +30,7 @@ import type {
   ForgotPasswordDto,
   LoginDto,
   LoginHistoryEntryDto,
+  LoginHistoryPageDto,
   IssuedAuthTokensDto,
   MeResponseDto,
   MessageResponseDto,
@@ -815,6 +816,25 @@ export class AuthService {
     return {
       user: this.userSvc.toResponse(user),
       tokens,
+    };
+  }
+
+  async getLoginHistoryPage(userId: number, page: number, pageSize: number): Promise<LoginHistoryPageDto> {
+    const { rows, total } = await this.loginHistoryRepo.listByUserPage(userId, pageSize, (page - 1) * pageSize);
+    return {
+      data: rows.map((row) => ({
+        loginId: row.loginId,
+        createdAt: row.createdAt.toISOString(),
+        loginType: row.loginType,
+        isSuccessful: row.isSuccessful,
+        failureReason: row.failureReason,
+        ipAddress: row.ipAddress,
+        userAgent: row.userAgent,
+      })),
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
     };
   }
 
