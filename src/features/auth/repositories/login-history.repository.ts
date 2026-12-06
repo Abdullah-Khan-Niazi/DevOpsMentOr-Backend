@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { count, desc, eq } from 'drizzle-orm';
 import { db, loginHistory } from '../../../app/database';
 
 export interface LoginHistoryRow {
@@ -22,6 +22,11 @@ export interface ILoginHistoryRepository {
     failureReason?: string;
   }): Promise<void>;
   listByUser(userId: number): Promise<LoginHistoryRow[]>;
+  listByUserPage(
+    userId: number,
+    limit: number,
+    offset: number,
+  ): Promise<{ rows: LoginHistoryRow[]; total: number }>;
 }
 
 export class LoginHistoryRepository implements ILoginHistoryRepository {
@@ -52,6 +57,25 @@ export class LoginHistoryRepository implements ILoginHistoryRepository {
       .limit(50);
 
     return rows;
+  }
+
+  async listByUserPage(
+    userId: number,
+    limit: number,
+    offset: number,
+  ): Promise<{ rows: LoginHistoryRow[]; total: number }> {
+    const where = eq(loginHistory.userId, userId);
+    const [rows, totals] = await Promise.all([
+      db
+        .select()
+        .from(loginHistory)
+        .where(where)
+        .orderBy(desc(loginHistory.createdAt), desc(loginHistory.loginId))
+        .limit(limit)
+        .offset(offset),
+      db.select({ value: count() }).from(loginHistory).where(where),
+    ]);
+    return { rows, total: Number(totals[0]?.value ?? 0) };
   }
 }
 
