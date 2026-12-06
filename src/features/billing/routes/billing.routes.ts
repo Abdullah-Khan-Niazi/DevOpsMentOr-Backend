@@ -12,6 +12,7 @@ import {
   CreatePortalSessionSchema,
   CreateSubscriptionSchema,
   InvoiceIdParamSchema,
+  OrgOverviewQuerySchema,
   OrderIdParamSchema,
   PaginatedQuerySchema,
   PaymentMethodIdParamSchema,
@@ -28,6 +29,7 @@ import {
 import { couponController } from '../controllers/coupon.controller';
 import { invoiceController } from '../controllers/invoice.controller';
 import { orderController } from '../controllers/order.controller';
+import { orgBillingController } from '../controllers/org-billing.controller';
 import { paymentMethodController } from '../controllers/payment-method.controller';
 import { stripePortalController, stripeWebhookController } from '../controllers/stripe.controller';
 import { subscriptionController } from '../controllers/subscription.controller';
@@ -134,6 +136,23 @@ billingRoutes.post(
   authenticate,
   validateRequest(CreatePortalSessionSchema, 'body'),
   asyncHandler((req, res) => stripePortalController.createSession(req, res)),
+);
+
+/** ── BIL-23/24 org admin billing (caller's org, resolved server-side) ── */
+billingRoutes.get(
+  '/org/overview',
+  authenticate,
+  authorizePermissions(PERMISSIONS.BILLING_ORG_MANAGE),
+  validateRequest(OrgOverviewQuerySchema, 'query'),
+  asyncHandler((req, res) => orgBillingController.getOverview(req, res)),
+);
+
+billingRoutes.get(
+  '/org/invoices/:id/download',
+  authenticate,
+  authorizePermissions(PERMISSIONS.BILLING_ORG_MANAGE),
+  validateRequest(InvoiceIdParamSchema, 'params'),
+  asyncHandler((req, res) => orgBillingController.downloadInvoice(req, res)),
 );
 
 /** ── BIL-15..18 + BIL-22 platform-admin billing ─────────────────────── */
