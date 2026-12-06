@@ -63,7 +63,12 @@ export class AdminAnnouncementController {
   }
 
   /** Admin list surface (drafts + published + expired). */
-  async list(_req: Request, res: Response): Promise<Response> {
+  async list(req: Request, res: Response): Promise<Response> {
+    const query = req.query as unknown as { page?: number; pageSize?: number };
+    if (query.page !== undefined) {
+      const result = await this.service.listPage(Number(query.page), Number(query.pageSize ?? 20));
+      return sendSuccess(res, result, 'Announcements retrieved successfully.');
+    }
     const announcements = await this.service.list();
     return sendSuccess(res, announcements, 'Announcements retrieved successfully.');
   }
