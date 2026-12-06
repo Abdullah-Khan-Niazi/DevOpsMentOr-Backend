@@ -2,7 +2,8 @@ import type { Request, Response } from 'express';
 import { sendSuccess } from '../../../shared/utils';
 import { planService } from '../services/plan.service';
 import { subscriptionService } from '../services/subscription.service';
-import { billingRepository } from '../repositories/billing.repository';
+import { PERMISSIONS } from '../../../shared/constants';
+import { orgBillingService } from '../services/org-billing.service';
 import { actorFrom, userIdFrom } from './billing-actor';
 
 /**
@@ -48,7 +49,11 @@ export class SubscriptionController {
   /** BIL-04: cancel own subscription (access continues until end_date). */
   async cancelSubscription(req: Request, res: Response): Promise<Response> {
     const actor = actorFrom(req);
-    const orgId = await billingRepository.getOrgId(actor.userId);
+    // Only an org admin may cancel the org plan; everyone else is scoped to their own rows.
+    const orgId = await orgBillingService.resolveManagedOrgId(
+      actor.userId,
+      req.user?.permissions.includes(PERMISSIONS.BILLING_ORG_MANAGE) ?? false,
+    );
     const result = await subscriptionService.cancel(
       Number(req.params.id),
       actor.userId,
