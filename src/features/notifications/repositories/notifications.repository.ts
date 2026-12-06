@@ -90,6 +90,10 @@ export interface INotificationsRepository {
     createdBy: number;
   }): Promise<number>;
   listAnnouncements(): Promise<AnnouncementRow[]>;
+  listAnnouncementsPage(
+    limit: number,
+    offset: number,
+  ): Promise<{ rows: AnnouncementRow[]; total: number }>;
   listPublished(): Promise<AnnouncementRow[]>;
   findAnnouncement(announcementId: number): Promise<AnnouncementRow | undefined>;
   updateAnnouncement(
@@ -303,6 +307,22 @@ export class NotificationsRepository implements INotificationsRepository {
       .select()
       .from(announcements)
       .orderBy(desc(announcements.createdAt));
+  }
+
+  async listAnnouncementsPage(
+    limit: number,
+    offset: number,
+  ): Promise<{ rows: AnnouncementRow[]; total: number }> {
+    const [rows, totals] = await Promise.all([
+      db
+        .select()
+        .from(announcements)
+        .orderBy(desc(announcements.createdAt), desc(announcements.announcementId))
+        .limit(limit)
+        .offset(offset),
+      db.select({ value: count() }).from(announcements),
+    ]);
+    return { rows, total: Number(totals[0]?.value ?? 0) };
   }
 
   async listPublished(): Promise<AnnouncementRow[]> {
