@@ -170,6 +170,11 @@ export class AuthController {
 
   async getLoginHistory(req: Request, res: Response): Promise<Response> {
     const userId = Number(req.user?.sub);
+    const query = req.query as unknown as { page?: number; pageSize?: number };
+    if (query.page !== undefined) {
+      const page = await authService.getLoginHistoryPage(userId, Number(query.page), Number(query.pageSize ?? 20));
+      return sendSuccess(res, page, 'Login history retrieved.', HTTP_STATUS.OK);
+    }
     const result = await authService.getLoginHistory(userId);
     return sendSuccess(res, result, 'Login history retrieved.', HTTP_STATUS.OK);
   }
