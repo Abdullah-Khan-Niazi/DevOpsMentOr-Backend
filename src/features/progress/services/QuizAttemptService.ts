@@ -4,7 +4,7 @@ import { db } from '../../../app/database';
 import {
   academyCourses,
   activityLogs,
-  labs,
+  labImages,
   modules,
   pointsHistory,
   quizAnswers,
@@ -131,7 +131,7 @@ interface FinalizeOutcome {
 }
 
 interface TerminalConfig {
-  labId: number;
+  imageId: number;
   mode: 'answer' | 'check';
   answerFormat: 'choice' | 'text' | null;
   setup: string[];
@@ -173,11 +173,11 @@ function misconfiguredQuestion(): AppError {
 /** Terminal block of a question config. Setup and check stay server-side (only read here). */
 function readTerminalConfig(config: Record<string, unknown> | null): TerminalConfig {
   const raw = config?.terminal;
-  if (!isRecord(raw) || typeof raw.labId !== 'number' || (raw.mode !== 'answer' && raw.mode !== 'check')) {
+  if (!isRecord(raw) || typeof raw.imageId !== 'number' || (raw.mode !== 'answer' && raw.mode !== 'check')) {
     throw misconfiguredQuestion();
   }
   return {
-    labId: raw.labId,
+    imageId: raw.imageId,
     mode: raw.mode,
     answerFormat: raw.answerFormat === 'text' ? 'text' : raw.answerFormat === 'choice' ? 'choice' : null,
     setup: Array.isArray(raw.setup) ? raw.setup.filter((command): command is string => typeof command === 'string') : [],
@@ -543,15 +543,15 @@ async function loadStagedMap(exec: Exec, userId: number, attemptId: number): Pro
   return staged;
 }
 
-async function loadLabNames(exec: Exec, labIds: number[]): Promise<Map<number, string>> {
-  if (labIds.length === 0) {
+async function loadImageNames(exec: Exec, imageIds: number[]): Promise<Map<number, string>> {
+  if (imageIds.length === 0) {
     return new Map();
   }
   const rows = await exec
-    .select({ labId: labs.labId, labName: labs.labName })
-    .from(labs)
-    .where(inArray(labs.labId, labIds));
-  return new Map(rows.map((row) => [row.labId, row.labName]));
+    .select({ imageId: labImages.imageId, name: labImages.name })
+    .from(labImages)
+    .where(inArray(labImages.imageId, imageIds));
+  return new Map(rows.map((row) => [row.imageId, row.name]));
 }
 
 /** Running balance = points_balance_after of the latest ledger row (D1). */
@@ -786,8 +786,9 @@ export class QuizAttemptService {
   }
 
   /**
-   * POST .../questions/:questionId/stage. Reuses the learner's running instance of the
-   * terminal lab, provisions one when none is active, runs the question's setup and records
+   * POST .../questions/:questionId/stage. Reuses the attempt's running terminal instance of the
+   * question's image, provisions one from the image when none is active (one instance per
+   * attempt; a question needing another image replaces it), runs the question's setup and records
    * the shell history count used later for guess detection.
    */
   async stageTerminal(
@@ -812,33 +813,63 @@ export class QuizAttemptService {
     await assertUnanswered(db, attemptId, questionId);
     const terminal = readTerminalConfig(question.config);
 
-    const current = await labService.getActiveInstance(userId);
-    let instance: {
+    const current = await labsRepository.findAnyActiveInstanceForUser(userId);
+    type StagedInstance = {
       instanceId: number;
       status: TerminalStageDto['status'];
       terminalWsUrl: string | null;
       expiresAt: string | null;
     };
-    let provisioned: boolean;
+    let staged: StagedInstance | null = null;
+    let provisioned = false;
+    let reusable = false;
     if (current) {
-      if (current.labId !== terminal.labId || current.status !== 'running') {
+      if (current.quizAttemptId !== attemptId) {
         throw new ConflictError('You already have an active lab environment. Terminate it first.', [
           { code: ERROR_CODES.INSTANCE_ALREADY_ACTIVE, instanceId: current.instanceId, labId: current.labId },
         ]);
       }
-      instance = current;
-      provisioned = false;
-      // Re-stage on the same running instance returns the existing record without rerunning setup.
-      const existing = await latestStaged(db, userId, attemptId, questionId);
-      if (existing && existing.instanceId === current.instanceId) {
-        return stageDto(attemptId, questionId, instance, existing.stagedAt, false);
+      if (current.imageId === terminal.imageId && current.status === 'running') {
+        const runtime = await labService.describeRuntime(current.instanceId);
+        if (runtime) {
+          reusable = true;
+          staged = {
+            instanceId: current.instanceId,
+            status: 'running',
+            terminalWsUrl: runtime.terminalWsUrl,
+            expiresAt: current.expiresAt?.toISOString() ?? null,
+          };
+          // Re-stage on the same running instance returns the existing record without rerunning setup.
+          const existing = await latestStaged(db, userId, attemptId, questionId);
+          if (existing && existing.instanceId === current.instanceId) {
+            return stageDto(attemptId, questionId, staged, existing.stagedAt, false);
+          }
+        }
       }
-    } else {
+      if (!reusable) {
+        await labService.terminateInstance(userId, current.instanceId, 'quiz terminal image changed');
+      }
+    }
+    if (!reusable) {
       // Provisioning takes the user lock itself and waits for the container: no lock is held here.
-      const created = await labService.provisionInstance(userId, terminal.labId, region);
-      instance = created;
+      const created = await labService.provisionImageInstance(
+        userId,
+        terminal.imageId,
+        { quizAttemptId: attemptId, quizId: quiz.quizId },
+        region,
+      );
+      staged = {
+        instanceId: created.instanceId,
+        status: 'running',
+        terminalWsUrl: created.terminalWsUrl,
+        expiresAt: created.expiresAt,
+      };
       provisioned = true;
     }
+    if (!staged) {
+      throw misconfiguredQuestion();
+    }
+    const instance: StagedInstance = staged;
 
     const lockKey = `lock:stage:quiz:${attemptId}:${questionId}`;
     await acquireStageMutex(lockKey);
@@ -861,7 +892,7 @@ export class QuizAttemptService {
             attemptId,
             questionId,
             quizId: quiz.quizId,
-            labId: terminal.labId,
+            imageId: terminal.imageId,
             instanceId: instance.instanceId,
             historyCount,
           },
@@ -902,7 +933,7 @@ export class QuizAttemptService {
     let guessed = false;
     if (question.questionType === 'terminal') {
       const terminal = readTerminalConfig(question.config);
-      const stage = await this.requireStagedInstance(userId, attemptId, question.questionId, terminal.labId);
+      const stage = await this.requireStagedInstance(userId, attemptId, question.questionId, terminal.imageId);
       if (terminal.mode === 'check') {
         if (!terminal.check) {
           throw misconfiguredQuestion();
@@ -998,6 +1029,7 @@ export class QuizAttemptService {
       throw closedAttempt();
     }
     await this.afterQuizEvent(userId, outcome.completedLessonIds);
+    await this.terminateAttemptTerminal(userId, attemptId);
     return this.buildResultDto(db, userId, outcome.state, {
       firstPass: outcome.firstPass,
       xp: { delta: outcome.passDelta, balance: outcome.balance },
@@ -1120,6 +1152,19 @@ export class QuizAttemptService {
     if (outcome) {
       await this.afterQuizEvent(userId, outcome.completedLessonIds);
     }
+    await this.terminateAttemptTerminal(userId, attemptId);
+  }
+
+  /** Tears down the attempt's terminal environment (best effort; the TTL monitor is the backstop). */
+  private async terminateAttemptTerminal(userId: number, attemptId: number): Promise<void> {
+    try {
+      const live = await labsRepository.findAnyActiveInstanceForUser(userId);
+      if (live && live.quizAttemptId === attemptId) {
+        await labService.terminateInstance(userId, live.instanceId, 'quiz attempt ended');
+      }
+    } catch (error) {
+      logger.warn({ err: error, userId, attemptId }, 'Quiz terminal teardown failed');
+    }
   }
 
   /** Post-commit follow-up (contracts 5.3). Never throws into the quiz response. */
@@ -1173,16 +1218,16 @@ export class QuizAttemptService {
     return question;
   }
 
-  /** The stored stage must still belong to the learner's running instance of the terminal lab (409 otherwise). */
+  /** The stored stage must still belong to the attempt's running instance of the terminal image (409 otherwise). */
   private async requireStagedInstance(
     userId: number,
     attemptId: number,
     questionId: number,
-    labId: number,
+    imageId: number,
   ): Promise<{ instanceId: number; historyCount: number }> {
     const staged = await latestStaged(db, userId, attemptId, questionId);
     const instance = staged ? await labsRepository.findInstanceForUser(userId, staged.instanceId) : null;
-    if (!staged || !instance || instance.status !== 'running' || instance.labId !== labId) {
+    if (!staged || !instance || instance.status !== 'running' || instance.imageId !== imageId || instance.quizAttemptId !== attemptId) {
       throw new ConflictError('Start the terminal environment for this question first.', [
         { code: ERROR_CODES.TERMINAL_NOT_STAGED },
       ]);
@@ -1213,9 +1258,9 @@ export class QuizAttemptService {
     const byId = new Map(questions.map((question) => [question.questionId, question]));
     const ordered = orderQuestions(attempt.attemptId, questions.map((question) => question.questionId));
     const staged = await loadStagedMap(exec, userId, attempt.attemptId);
-    const labNames = await loadLabNames(
+    const imageNames = await loadImageNames(
       exec,
-      questions.flatMap((question) => (question.questionType === 'terminal' ? [readTerminalConfig(question.config).labId] : [])),
+      questions.flatMap((question) => (question.questionType === 'terminal' ? [readTerminalConfig(question.config).imageId] : [])),
     );
     const penalties = answers.size > 0 ? await loadQuizPenalties(exec, userId, attempt.attemptId) : null;
     const balance = answers.size > 0 ? await latestBalance(exec, userId) : 0;
@@ -1235,8 +1280,8 @@ export class QuizAttemptService {
           position: index + 1,
           terminal: terminalConfig
             ? {
-                labId: terminalConfig.labId,
-                labName: labNames.get(terminalConfig.labId) ?? '',
+                imageId: terminalConfig.imageId,
+                imageName: imageNames.get(terminalConfig.imageId) ?? '',
                 mode: terminalConfig.mode,
                 answerFormat: terminalConfig.answerFormat,
                 staged: record ? { instanceId: record.instanceId, stagedAt: record.stagedAt.toISOString() } : null,

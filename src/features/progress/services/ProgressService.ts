@@ -21,6 +21,8 @@ import type {
   ModuleItemProgressDto,
   ModuleProgressSummary,
   OrgStudentProgressDto,
+  OrgStudentProgressPageDto,
+  OrgStudentProgressQuery,
   StudentDetailProgressDto,
   StudentProgressDto,
 } from '../dto/progress.dto';
@@ -509,6 +511,78 @@ export class ProgressService {
     }));
   }
 
+  /**
+   * F5-API-11 paged. Sorting by name pages the student list first and computes progress for that
+   * page only; sorting by a progress metric computes every student, then sorts and slices.
+   */
+  async getOrgStudentsProgressPage(
+    orgId: number,
+    actor: ProgressActor,
+    query: OrgStudentProgressQuery,
+    courseId?: number,
+  ): Promise<OrgStudentProgressPageDto> {
+    const role = await this.deps.memberships.getRoleInOrg(actor.userId, orgId);
+    if (role !== 'org_admin' && !this.isPlatformAdmin(actor)) {
+      throw new ForbiddenError('Organization-wide progress requires organization admin access.');
+    }
+    const needle = query.search?.toLowerCase() ?? '';
+    const students = (await this.deps.repo.listOrgStudents(orgId)).filter(
+      (student) =>
+        needle === '' ||
+        (student.fullName ?? '').toLowerCase().includes(needle) ||
+        student.email.toLowerCase().includes(needle),
+    );
+    const total = students.length;
+    const page = { page: query.page, pageSize: query.pageSize, total, totalPages: Math.ceil(total / query.pageSize) };
+    if (total === 0) {
+      return { data: [], ...page };
+    }
+    let selected: number | null;
+    if (courseId !== undefined) {
+      await this.requirePublishedCourse(courseId);
+      selected = courseId;
+    } else {
+      selected = await this.deps.repo.findFirstAssignedCourseForOrg(orgId);
+    }
+    const direction = query.sortDir === 'desc' ? -1 : 1;
+    const start = (query.page - 1) * query.pageSize;
+    const classOf = new Map(students.map((student) => [student.userId, student.className]));
+
+    if (query.sortBy === 'fullName') {
+      const ordered = [...students].sort(
+        (a, b) => (a.fullName ?? '').localeCompare(b.fullName ?? '') * direction || a.userId - b.userId,
+      );
+      const slice = ordered.slice(start, start + query.pageSize);
+      const base = await this.buildStudentProgressList(slice.map((student) => student.userId), selected);
+      const byUserId = new Map(base.map((student) => [student.userId, student]));
+      return {
+        data: slice.map((student) => ({ ...byUserId.get(student.userId)!, className: student.className })),
+        ...page,
+      };
+    }
+
+    const base = await this.buildStudentProgressList(students.map((student) => student.userId), selected);
+    const metric = (student: StudentProgressDto): number => {
+      switch (query.sortBy) {
+        case 'labsCompleted':
+          return student.labsCompleted;
+        case 'lastActiveAt':
+          return student.lastActiveAt ? new Date(student.lastActiveAt).getTime() : -1;
+        case 'status':
+          return student.progressPercentage >= 100 ? 1 : 0;
+        default:
+          return student.progressPercentage;
+      }
+    };
+    const ordered = [...base].sort((a, b) => (metric(a) - metric(b)) * direction || a.userId - b.userId);
+    return {
+      data: ordered
+        .slice(start, start + query.pageSize)
+        .map((student) => ({ ...student, className: classOf.get(student.userId) ?? null })),
+      ...page,
+    };
+  }
+
   /** F5-API-12: platform admin full progress read for any user. */
   async getAdminUserProgress(userId: number, courseId?: number): Promise<AdminUserProgressDto> {
     const user = await this.deps.repo.findUser(userId);
@@ -691,7 +765,7 @@ export class ProgressService {
   /** Number of steps of a stored lab spec (0 when not runnable). */
   private countLabSteps(raw: unknown): number {
     const parsed = parseLabSpec(raw);
-    return parsed.kind === 'v2' ? parsed.spec.steps.length : 0;
+    return parsed.kind === 'v3' ? parsed.spec.steps.length : 0;
   }
 
   private isPlatformAdmin(actor: ProgressActor): boolean {
