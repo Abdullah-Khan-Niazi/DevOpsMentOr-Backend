@@ -125,6 +125,8 @@ vi.mock('../../../src/features/operations/services/admin-event.service', () => (
     create: vi.fn(),
     update: vi.fn(),
     listAttendees: vi.fn(),
+    list: vi.fn(),
+    remove: vi.fn(),
   },
 }));
 vi.mock('../../../src/features/operations/services/file.service', () => ({
@@ -624,6 +626,71 @@ describe(' HTTP integration + security matrix', () => {
       expect(adminEventServiceMock.create).toHaveBeenCalledWith(
         expect.objectContaining({ userId: 1 }),
         expect.objectContaining({ title: 'Webinar' }),
+      );
+    });
+
+    it('accepts null optional fields when creating an event', async () => {
+      asUser({ sub: 1, permissions: ADMIN });
+      adminEventServiceMock.create.mockResolvedValue({ eventId: 2, title: 'Meetup' });
+      await request(app)
+        .post('/admin/events')
+        .send({
+          title: 'Meetup',
+          eventType: 'meetup',
+          startTime: '2026-09-01T10:00:00Z',
+          description: null,
+          endTime: null,
+          timezone: null,
+          registrationDeadline: null,
+        })
+        .expect(201);
+    });
+
+    it('lists every event with defaults and parsed filters', async () => {
+      asUser({ sub: 1, permissions: ADMIN });
+      adminEventServiceMock.list.mockResolvedValue({
+        data: [],
+        total: 0,
+        page: 1,
+        pageSize: 20,
+        totalPages: 1,
+      });
+      await request(app).get('/admin/events').expect(200);
+      expect(adminEventServiceMock.list).toHaveBeenLastCalledWith(
+        { eventType: undefined, when: 'all', search: undefined, isActive: undefined },
+        1,
+        20,
+      );
+
+      await request(app)
+        .get('/admin/events?page=2&pageSize=10&eventType=workshop&when=past&status=cancelled&search=%20docker%20')
+        .expect(200);
+      expect(adminEventServiceMock.list).toHaveBeenLastCalledWith(
+        { eventType: 'workshop', when: 'past', search: 'docker', isActive: false },
+        2,
+        10,
+      );
+    });
+
+    it('rejects an unknown time filter (422)', async () => {
+      asUser({ sub: 1, permissions: ADMIN });
+      const response = await request(app).get('/admin/events?when=soon');
+      expect(response.status).toBe(422);
+    });
+
+    it('denies the event list to non-admins (403)', async () => {
+      asUser({ sub: 2, permissions: NONE });
+      await request(app).get('/admin/events').expect(403);
+      await request(app).delete('/admin/events/1').expect(403);
+    });
+
+    it('deletes an event as admin', async () => {
+      asUser({ sub: 1, permissions: ADMIN });
+      adminEventServiceMock.remove.mockResolvedValue(undefined);
+      await request(app).delete('/admin/events/7').expect(200);
+      expect(adminEventServiceMock.remove).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 1 }),
+        7,
       );
     });
 
