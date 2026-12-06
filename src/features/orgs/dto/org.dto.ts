@@ -38,6 +38,17 @@ export interface AdminOrgListDto {
   page: number;
   pageSize: number;
   totalPages: number;
+  /** Distinct industries across all organizations (for the filter menu). */
+  industries: string[];
+}
+
+/** ORG-02 list filters (all optional; `sort` defaults to newest first). */
+export interface AdminOrgListFilters {
+  search?: string;
+  industry?: string;
+  billing?: 'with' | 'without';
+  createdWithinDays?: number;
+  sort?: 'newest' | 'oldest' | 'name_asc' | 'name_desc';
 }
 
 /** ORG-06 own-org view (Org Dashboard) */
@@ -184,6 +195,25 @@ export interface OrgUserDto {
   classes: Array<{ classId: number; className: string }>;
   enrolledAt: string;
   completedModules: number;
+}
+
+export interface OrgUserListQuery {
+  page: number;
+  pageSize: number;
+  role?: OrgUserDto['role'];
+  search?: string;
+  sortBy: 'name' | 'role' | 'classes' | 'enrolledAt';
+  sortDir: 'asc' | 'desc';
+}
+
+export interface OrgUserPageDto {
+  data: OrgUserDto[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  /** Member counts per role across the whole organization (ignores role/search filters). */
+  roleCounts: { all: number; org_admin: number; professor: number; org_student: number };
 }
 
 export interface OrgUserDetailDto extends OrgUserDto {
