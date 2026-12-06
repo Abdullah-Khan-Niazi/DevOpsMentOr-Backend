@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
 import { sendSuccess } from '../../../shared/utils';
-import { HTTP_STATUS, PERMISSIONS } from '../../../shared/constants';
+import { HTTP_STATUS } from '../../../shared/constants';
 import { adminLabService, type AdminActor } from '../services/AdminLabService';
 
 function actorFrom(req: Request): AdminActor {
@@ -11,29 +11,17 @@ function actorFrom(req: Request): AdminActor {
   };
 }
 
+/** `?confirm=1` was sent (parsed by `confirmQuerySchema`). */
+function confirmed(req: Request): boolean {
+  return req.query.confirm === (true as unknown as string);
+}
+
 /** F6 §08 admin surface (LAB-16..LAB-22), gated at the router layer. */
 export class AdminLabController {
   /** List all labs for admin console */
   async listLabs(_req: Request, res: Response): Promise<Response> {
     const labs = await adminLabService.listLabsAdmin();
     return sendSuccess(res, { labs }, 'Labs retrieved successfully.');
-  }
-
-  /** Labs catalog entries joined to the imported labs. */
-  async catalog(req: Request, res: Response): Promise<Response> {
-    const labs = await adminLabService.catalog(Boolean(req.query.unusedOnly));
-    return sendSuccess(res, { labs }, 'Catalog retrieved successfully.');
-  }
-
-  /** `POST /admin/labs/import`: 201 for a new lab, 200 for a re-import. */
-  async importLab(req: Request, res: Response): Promise<Response> {
-    const result = await adminLabService.importFromCatalog(actorFrom(req), req.body.slug);
-    return sendSuccess(
-      res,
-      result,
-      result.created ? 'Lab imported successfully.' : 'Lab re-imported successfully.',
-      result.created ? HTTP_STATUS.CREATED : HTTP_STATUS.OK,
-    );
   }
 
   /** Live editor validation; invalid input is reported in the body, never as 422. */
@@ -48,7 +36,12 @@ export class AdminLabController {
   }
 
   async saveSpec(req: Request, res: Response): Promise<Response> {
-    const result = await adminLabService.saveSpec(actorFrom(req), Number(req.params.labId), req.body.spec);
+    const result = await adminLabService.saveSpec(
+      actorFrom(req),
+      Number(req.params.labId),
+      req.body.spec,
+      confirmed(req),
+    );
     return sendSuccess(res, result, 'Lab spec saved successfully.');
   }
 
@@ -57,14 +50,20 @@ export class AdminLabController {
     return sendSuccess(res, result, 'Lab deleted successfully.');
   }
 
-  async testCheck(req: Request, res: Response): Promise<Response> {
-    const result = await adminLabService.testCheck(
-      actorFrom(req),
-      Number(req.params.labId),
-      req.body,
-      req.user?.permissions.includes(PERMISSIONS.PLATFORM_LABS_ADMIN) === true,
-    );
-    return sendSuccess(res, result, 'Check evaluated.');
+  /** `POST /admin/labs/:labId/test-run` */
+  async testRun(req: Request, res: Response): Promise<Response> {
+    const result = await adminLabService.testRun(actorFrom(req), Number(req.params.labId), req.body);
+    return sendSuccess(res, result, 'Step tested.');
+  }
+
+  async duplicateLab(req: Request, res: Response): Promise<Response> {
+    const lab = await adminLabService.duplicateLab(actorFrom(req), Number(req.params.labId));
+    return sendSuccess(res, { lab }, 'Lab duplicated successfully.', HTTP_STATUS.CREATED);
+  }
+
+  async exportLab(req: Request, res: Response): Promise<Response> {
+    const result = await adminLabService.exportLab(Number(req.params.labId));
+    return sendSuccess(res, result, 'Lab exported successfully.');
   }
 
   /** List all tracks for admin console */
@@ -123,8 +122,13 @@ export class AdminLabController {
 
   /** LAB-17 */
   async updateLab(req: Request, res: Response): Promise<Response> {
-    const lab = await adminLabService.updateLab(actorFrom(req), Number(req.params.labId), req.body);
-    return sendSuccess(res, { lab }, 'Lab updated successfully.');
+    const result = await adminLabService.updateLab(
+      actorFrom(req),
+      Number(req.params.labId),
+      req.body,
+      confirmed(req),
+    );
+    return sendSuccess(res, result, 'Lab updated successfully.');
   }
 
   /** LAB-18 */
