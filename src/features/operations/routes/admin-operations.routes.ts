@@ -12,6 +12,7 @@ import { emailTemplateController } from '../controllers/email-template.controlle
 import { listFiles, uploadFile } from '../controllers/file.controller';
 import { singlePlatformFileUpload } from '../controllers/file.controller';
 import {
+  adminListEventsQuerySchema,
   attendeesQuerySchema,
   createEventSchema,
   eventIdParamSchema,
@@ -29,6 +30,14 @@ const adminOperationsRouter = Router();
 
 adminOperationsRouter.use(authenticate);
 
+/** GET /api/admin/events: every event, paginated, with filters. */
+adminOperationsRouter.get(
+  '/events',
+  authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
+  validateRequest(adminListEventsQuerySchema, 'query'),
+  asyncHandler((req, res) => adminEventController.list(req, res)),
+);
+
 /** OPS-24: POST /api/admin/events */
 adminOperationsRouter.post(
   '/events',
@@ -44,6 +53,14 @@ adminOperationsRouter.patch(
   validateRequest(eventIdParamSchema, 'params'),
   validateRequest(updateEventSchema),
   asyncHandler((req, res) => adminEventController.update(req, res)),
+);
+
+/** DELETE /api/admin/events/:id (registrations cascade). */
+adminOperationsRouter.delete(
+  '/events/:eventId',
+  authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
+  validateRequest(eventIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminEventController.remove(req, res)),
 );
 
 /** OPS-26: GET /api/admin/events/:id/attendees */
