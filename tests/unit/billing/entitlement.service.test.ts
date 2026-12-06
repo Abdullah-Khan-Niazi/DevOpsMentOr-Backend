@@ -130,4 +130,15 @@ describe('EntitlementService (AC-01, AC-13, invariant 11)', () => {
     const service = new EntitlementService(deps);
     await expect(service.assertLabAccess(7, 1)).resolves.toBeUndefined();
   });
+
+  it('reports org seat usage with the system setting, or the plan fallback', async () => {
+    const deps = makeDeps();
+    (deps.repo.countOrgMembers as ReturnType<typeof vi.fn>).mockResolvedValue(12);
+    (deps.repo.getPlanSeatLimit as ReturnType<typeof vi.fn>).mockResolvedValueOnce(25);
+    const service = new EntitlementService(deps);
+    await expect(service.getOrgSeatUsage(3, 'enterprise')).resolves.toEqual({ limit: 25, used: 12 });
+    await expect(service.getOrgSeatUsage(3, 'enterprise')).resolves.toEqual({ limit: 10, used: 12 });
+    expect(deps.seatFallback).toHaveBeenCalledWith('enterprise');
+    expect(deps.repo.countOrgMembers).toHaveBeenCalledWith(3);
+  });
 });

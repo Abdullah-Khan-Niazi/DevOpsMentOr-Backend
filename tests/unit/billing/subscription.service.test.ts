@@ -32,6 +32,7 @@ function makeDeps(overrides: Partial<Mocked<SubscriptionServiceDeps>> = {}): Moc
       findOwnedById: vi.fn(async () => null),
       findOwnedPaymentMethod: vi.fn(async () => null),
       getOrgId: vi.fn(async () => null),
+      getOrganizationSummary: vi.fn(async () => null),
       getUserIdentity: vi.fn(async () => ({ email: 'a@b.c', fullName: 'A' })),
       insertSubscriptionWithOrder: vi.fn(async () => ({ subscriptionId: 9, orderId: 10 })),
       nextOrderNumber: vi.fn(async () => 'DM-ORD-2026-000001'),
@@ -170,7 +171,31 @@ describe('SubscriptionService (BIL-02/03/04)', () => {
 
     const freeDeps = makeDeps();
     const freeService = new SubscriptionService(freeDeps);
-    await expect(freeService.getCurrent(7)).resolves.toEqual({ planType: 'free', subscription: null });
+    await expect(freeService.getCurrent(7)).resolves.toEqual({
+      planType: 'free',
+      subscription: null,
+      organization: null,
+    });
+  });
+
+  it('falls back to the org plan and names the providing organization', async () => {
+    const deps = makeDeps();
+    (deps.repo.getOrgId as ReturnType<typeof vi.fn>).mockResolvedValue(4);
+    (deps.repo.getOrganizationSummary as ReturnType<typeof vi.fn>).mockResolvedValue({
+      organizationId: 4,
+      name: 'Acme',
+      billingEmail: null,
+    });
+    (deps.repo.findActiveOrgSubscription as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...ACTIVE_ROW,
+      organizationId: 4,
+      planType: 'enterprise',
+    });
+    const service = new SubscriptionService(deps);
+    const current = await service.getCurrent(7);
+    expect(deps.repo.findActiveOrgSubscription).toHaveBeenCalledWith(4);
+    expect(current.planType).toBe('enterprise');
+    expect(current.organization).toEqual({ id: 4, name: 'Acme' });
   });
 
   it('only allows cancelling own subscriptions (403 otherwise)', async () => {
