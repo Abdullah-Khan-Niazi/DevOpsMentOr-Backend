@@ -98,8 +98,8 @@ vi.mock('../../../src/features/labs/services/SlidesService', () => ({
 vi.mock('../../../src/features/labs/services/AdminLabService', () => ({
   adminLabService: {
     listLabsAdmin: vi.fn(),
-    catalog: vi.fn(),
-    importFromCatalog: vi.fn(),
+    duplicateLab: vi.fn(),
+    exportLab: vi.fn(),
     validateSpec: vi.fn(),
     createLab: vi.fn(),
     getLab: vi.fn(),
@@ -107,7 +107,7 @@ vi.mock('../../../src/features/labs/services/AdminLabService', () => ({
     saveSpec: vi.fn(),
     publishLab: vi.fn(),
     deleteLab: vi.fn(),
-    testCheck: vi.fn(),
+    testRun: vi.fn(),
     listTracksAdmin: vi.fn(),
     createTrack: vi.fn(),
     getTrack: vi.fn(),
@@ -342,7 +342,7 @@ describe(' HTTP integration + security matrix', () => {
         slug: 'docker-deep-dive',
         difficultyId: 1,
         labType: 'pro_lab',
-        proLabConfig: { totalMachines: 2, requiredRootCount: 1 },
+        imageId: 3,
       });
       expect(res.status).toBe(201);
     });
@@ -541,8 +541,6 @@ describe('admin labs and tracks matrix', () => {
 
   const manageRoutes = [
     { method: 'get', path: '/admin/labs' },
-    { method: 'get', path: '/admin/labs/catalog' },
-    { method: 'post', path: '/admin/labs/import' },
     { method: 'post', path: '/admin/labs/spec/validate' },
     { method: 'post', path: '/admin/labs' },
     { method: 'get', path: '/admin/labs/1' },
@@ -550,7 +548,9 @@ describe('admin labs and tracks matrix', () => {
     { method: 'put', path: '/admin/labs/1/spec' },
     { method: 'patch', path: '/admin/labs/1/publish' },
     { method: 'delete', path: '/admin/labs/1' },
-    { method: 'post', path: '/admin/labs/1/test-check' },
+    { method: 'post', path: '/admin/labs/1/duplicate' },
+    { method: 'get', path: '/admin/labs/1/export' },
+    { method: 'post', path: '/admin/labs/1/test-run' },
     { method: 'get', path: '/admin/tracks' },
     { method: 'post', path: '/admin/tracks' },
     { method: 'get', path: '/admin/tracks/1' },
@@ -573,44 +573,23 @@ describe('admin labs and tracks matrix', () => {
     expect((await request(app).delete('/admin/lab-instances/42').send({})).status).toBe(403);
   });
 
-  it('catalog: 200 with the query parsed, 422 for a bad unusedOnly', async () => {
-    adminLabServiceMock.catalog.mockResolvedValue([] as never);
-    expect((await request(app).get('/admin/labs/catalog?unusedOnly=true')).status).toBe(200);
-    expect(adminLabServiceMock.catalog).toHaveBeenCalledWith(true);
-    expect((await request(app).get('/admin/labs/catalog?unusedOnly=maybe')).status).toBe(422);
-  });
-
-  it('import: only CxxMxxLxx slugs, strict body; 404/409/503 map from the service', async () => {
-    adminLabServiceMock.importFromCatalog.mockResolvedValue({ lab: { labId: 1 }, created: true } as never);
-    expect((await request(app).post('/admin/labs/import').send({ slug: 'C01M01L01' })).status).toBeLessThan(300);
-    for (const body of [{ slug: 'docker' }, { slug: 'C01M01L01', activate: true }, {}]) {
-      expect((await request(app).post('/admin/labs/import').send(body)).status).toBe(422);
-    }
-    adminLabServiceMock.importFromCatalog.mockRejectedValueOnce(new NotFoundError('not in catalog', [{ code: 'CATALOG_LAB_NOT_FOUND' }]));
-    expect((await request(app).post('/admin/labs/import').send({ slug: 'C01M01L09' })).status).toBe(404);
-    adminLabServiceMock.importFromCatalog.mockRejectedValueOnce(new AppError('down', 503, [{ code: 'CATALOG_UNAVAILABLE' }]));
-    expect((await request(app).post('/admin/labs/import').send({ slug: 'C01M01L01' })).status).toBe(503);
-  });
-
   it('spec validate never 422s on a bad spec; spec save does', async () => {
     adminLabServiceMock.validateSpec.mockReturnValue({ valid: false, issues: [{ path: 'steps', message: 'bad' }], warnings: [] } as never);
     const res = await request(app).post('/admin/labs/spec/validate').send({ spec: { junk: true } });
     expect(res.status).toBe(200);
     expect(res.body.data.valid).toBe(false);
-    expect((await request(app).put('/admin/labs/1/spec').send({ spec: { version: 2 } })).status).toBe(422);
+    expect((await request(app).put('/admin/labs/1/spec').send({})).status).toBe(422);
     expect(adminLabServiceMock.saveSpec).not.toHaveBeenCalled();
+    adminLabServiceMock.saveSpec.mockRejectedValueOnce(new ValidationError('bad', [{ code: 'LAB_SPEC_INVALID' }]));
+    expect((await request(app).put('/admin/labs/1/spec').send({ spec: { version: 2 } })).status).toBe(422);
   });
 
-  it('publish: 409 LAB_NOT_READY and CATALOG_LAB_NOT_FOUND, 503 CATALOG_UNAVAILABLE', async () => {
+  it('publish: 409 LAB_NOT_READY', async () => {
     adminLabServiceMock.publishLab.mockResolvedValue({ labId: 1, isActive: true } as never);
     expect((await request(app).patch('/admin/labs/1/publish').send({ isActive: true })).status).toBe(200);
     expect((await request(app).patch('/admin/labs/1/publish').send({})).status).toBe(422);
-    for (const code of ['LAB_NOT_READY', 'CATALOG_LAB_NOT_FOUND']) {
-      adminLabServiceMock.publishLab.mockRejectedValueOnce(new ConflictError('gate', [{ code }]));
-      expect((await request(app).patch('/admin/labs/1/publish').send({ isActive: true })).status).toBe(409);
-    }
-    adminLabServiceMock.publishLab.mockRejectedValueOnce(new AppError('down', 503, [{ code: 'CATALOG_UNAVAILABLE' }]));
-    expect((await request(app).patch('/admin/labs/1/publish').send({ isActive: true })).status).toBe(503);
+    adminLabServiceMock.publishLab.mockRejectedValueOnce(new ConflictError('gate', [{ code: 'LAB_NOT_READY' }]));
+    expect((await request(app).patch('/admin/labs/1/publish').send({ isActive: true })).status).toBe(409);
   });
 
   it('delete: 409 LAB_IN_USE / LAB_HAS_LEARNER_DATA and 404', async () => {
@@ -622,14 +601,32 @@ describe('admin labs and tracks matrix', () => {
     expect((await request(app).delete('/admin/labs/9')).status).toBe(404);
   });
 
-  it('test-check body needs exactly one of stepId or check and passes labs-admin through', async () => {
-    adminLabServiceMock.testCheck.mockResolvedValue({ result: { passed: true } } as never);
-    expect((await request(app).post('/admin/labs/1/test-check').send({ instanceId: 8, stepId: 's1' })).status).toBe(200);
-    for (const body of [{ instanceId: 8 }, { instanceId: 8, stepId: 's1', check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } } }, { stepId: 's1' }]) {
-      expect((await request(app).post('/admin/labs/1/test-check').send(body)).status).toBe(422);
+  it('test-run needs a stepId, forwards reset and rejects unknown keys', async () => {
+    adminLabServiceMock.testRun.mockResolvedValue({ passed: true, ranSetupFor: [] } as never);
+    expect((await request(app).post('/admin/labs/1/test-run').send({ stepId: 's1', reset: true })).status).toBe(200);
+    expect(adminLabServiceMock.testRun.mock.calls[0][2]).toEqual({ stepId: 's1', reset: true });
+    for (const body of [{}, { stepId: 's1', instanceId: 8 }]) {
+      expect((await request(app).post('/admin/labs/1/test-run').send(body)).status).toBe(422);
     }
-    expect(adminLabServiceMock.testCheck).toHaveBeenCalledTimes(1);
-    expect(adminLabServiceMock.testCheck.mock.calls[0][3]).toBe(false);
+    expect(adminLabServiceMock.testRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('confirm flag: PATCH and spec save pass ?confirm=1 as true, otherwise false', async () => {
+    adminLabServiceMock.updateLab.mockResolvedValue({ lab: { labId: 1 }, warnings: [], liveInstances: 0 } as never);
+    await request(app).patch('/admin/labs/1?confirm=1').send({ ramMb: 1024 });
+    await request(app).patch('/admin/labs/1').send({ ramMb: 1024 });
+    expect(adminLabServiceMock.updateLab.mock.calls[0][3]).toBe(true);
+    expect(adminLabServiceMock.updateLab.mock.calls[1][3]).toBe(false);
+    adminLabServiceMock.saveSpec.mockRejectedValueOnce(new ConflictError('live', [{ code: 'LAB_IN_USE', liveInstances: 2 }]));
+    const res = await request(app).put('/admin/labs/1/spec').send({ spec: {} });
+    expect(res.status).toBe(409);
+  });
+
+  it('duplicate answers 201 and export 200', async () => {
+    adminLabServiceMock.duplicateLab.mockResolvedValue({ labId: 2 } as never);
+    adminLabServiceMock.exportLab.mockResolvedValue({ lab: {}, walkthroughMd: null } as never);
+    expect((await request(app).post('/admin/labs/1/duplicate')).status).toBe(201);
+    expect((await request(app).get('/admin/labs/1/export')).status).toBe(200);
   });
 
   it('tracks: create is strict (content and totalLabs rejected), SINGLE_TRACK_ONLY maps to 409', async () => {
