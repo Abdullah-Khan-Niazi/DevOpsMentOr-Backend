@@ -83,3 +83,11 @@ export interface AdminAnnouncementDto {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface AdminAnnouncementPageDto {
+  data: AdminAnnouncementDto[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
