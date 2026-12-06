@@ -113,6 +113,17 @@ export class EntitlementService {
     }
   }
 
+  /**
+   * Seat usage for an org plan: the allowance from `system_settings`
+   * (falling back to the plan catalog) and the active member count. This is
+   * the single definition used by both enforcement and billing views.
+   */
+  async getOrgSeatUsage(orgId: number, planType: PlanType): Promise<{ limit: number; used: number }> {
+    const limit = (await this.deps.repo.getPlanSeatLimit(planType)) ?? this.deps.seatFallback(planType);
+    const used = await this.deps.repo.countOrgMembers(orgId);
+    return { limit, used };
+  }
+
   /** Org seat enforcement (invariant 11): org plan users count against seats. */
   private async orgSeatExceeded(userId: number): Promise<boolean> {
     const orgId = await this.deps.repo.getOrgId(userId);
@@ -123,10 +134,8 @@ export class EntitlementService {
     if (!orgSub) {
       return false;
     }
-    const seatLimit =
-      (await this.deps.repo.getPlanSeatLimit(orgSub.planType)) ?? this.deps.seatFallback(orgSub.planType);
-    const members = await this.deps.repo.countOrgMembers(orgId);
-    return members > seatLimit;
+    const { limit, used } = await this.getOrgSeatUsage(orgId, orgSub.planType);
+    return used > limit;
   }
 }
 

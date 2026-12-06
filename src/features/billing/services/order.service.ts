@@ -34,7 +34,7 @@ function defaultDeps(): OrderServiceDeps {
   };
 }
 
-function toDto(row: OrderInvoiceRow): OrderDto {
+export function toOrderDto(row: OrderInvoiceRow): OrderDto {
   return {
     orderId: row.orderId,
     userId: row.userId,
@@ -101,7 +101,7 @@ export class OrderService {
     limit: number,
   ): Promise<{ items: OrderDto[]; total: number; page: number; limit: number }> {
     const { rows, total } = await this.deps.repo.listOrdersByUser(userId, page, limit);
-    return { items: rows.map(toDto), total, page, limit };
+    return { items: rows.map(toOrderDto), total, page, limit };
   }
 
   async getById(orderId: number): Promise<OrderRow | null> {

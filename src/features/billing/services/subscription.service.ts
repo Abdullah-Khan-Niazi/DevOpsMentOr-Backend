@@ -5,6 +5,7 @@ import { isCardDeclined, runStripeCall, stripeAdapter } from '../adapters/stripe
 import type {
   CancelSubscriptionDto,
   CreateSubscriptionResultDto,
+  CurrentSubscriptionOrganizationDto,
   PlanType,
   SubscriptionChangedEvent,
   SubscriptionDto,
@@ -36,6 +37,7 @@ export interface SubscriptionServiceDeps {
     | 'findOwnedById'
     | 'findOwnedPaymentMethod'
     | 'getOrgId'
+    | 'getOrganizationSummary'
     | 'getUserIdentity'
     | 'insertSubscriptionWithOrder'
     | 'nextOrderNumber'
@@ -258,19 +260,25 @@ export class SubscriptionService {
   }
 
   /** BIL-03: current subscription for the session user (free when none). */
-  async getCurrent(userId: number): Promise<{ planType: PlanType; subscription: SubscriptionDto | null }> {
+  async getCurrent(userId: number): Promise<{
+    planType: PlanType;
+    subscription: SubscriptionDto | null;
+    organization: CurrentSubscriptionOrganizationDto | null;
+  }> {
+    const orgId = await this.deps.repo.getOrgId(userId);
+    const orgSummary = orgId !== null ? await this.deps.repo.getOrganizationSummary(orgId) : null;
+    const organization = orgSummary ? { id: orgSummary.organizationId, name: orgSummary.name } : null;
     const row = await this.deps.repo.findActiveByUser(userId);
     if (!row) {
-      const orgId = await this.deps.repo.getOrgId(userId);
       if (orgId !== null) {
         const orgSub = await this.deps.repo.findActiveOrgSubscription(orgId);
         if (orgSub) {
-          return { planType: orgSub.planType, subscription: toDto(orgSub) };
+          return { planType: orgSub.planType, subscription: toDto(orgSub), organization };
         }
       }
-      return { planType: 'free', subscription: null };
+      return { planType: 'free', subscription: null, organization };
     }
-    return { planType: row.planType, subscription: toDto(row) };
+    return { planType: row.planType, subscription: toDto(row), organization };
   }
 
   /** BIL-04: soft cancellation; access continues until `end_date` (AC-09). */
