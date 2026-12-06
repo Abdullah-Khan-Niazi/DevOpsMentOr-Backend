@@ -138,6 +138,22 @@ export interface OrgStudentProgressDto extends StudentProgressDto {
   className: string | null;
 }
 
+export interface OrgStudentProgressQuery {
+  page: number;
+  pageSize: number;
+  search?: string;
+  sortBy: 'fullName' | 'progressPercentage' | 'labsCompleted' | 'lastActiveAt' | 'status';
+  sortDir: 'asc' | 'desc';
+}
+
+export interface OrgStudentProgressPageDto {
+  data: OrgStudentProgressDto[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
 /** Platform-admin full progress view for a single user. */
 export interface AdminUserProgressDto {
   user: {
@@ -257,8 +273,8 @@ export interface LearnerQuizQuestionDto {
   /** [] for fill_blank and terminal text/check. */
   options: Array<{ answerId: number; answerText: string }>;
   terminal: null | {
-    labId: number;
-    labName: string;
+    imageId: number;
+    imageName: string;
     mode: 'answer' | 'check';
     answerFormat: 'choice' | 'text' | null;
     /** Latest QUIZ_TERMINAL_STAGED of this attempt and question. */
