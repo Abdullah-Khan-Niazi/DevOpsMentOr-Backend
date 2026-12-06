@@ -42,7 +42,9 @@ import {
   myClassQuerySchema,
   orgAndClassParamSchema,
   orgIdParamSchema,
+  orgClassListQuerySchema,
   orgListQuerySchema,
+  orgUsersQuerySchema,
   rosterQuerySchema,
   switchOrgSchema,
   updateAssignmentSchema,
@@ -224,6 +226,7 @@ orgRoutes.get(
   authenticate,
   authorizePermissions(PERMISSIONS.ORG_MANAGE),
   requireOrgStaff(),
+  validateRequest(orgUsersQuerySchema, 'query'),
   asyncHandler((req, res) => orgController.listOrgUsers(req, res)),
 );
 
@@ -259,7 +262,7 @@ orgRoutes.get(
   authenticate,
   authorizePermissions(PERMISSIONS.ORG_READ),
   requireOrgMembership(),
-  validateRequest(orgListQuerySchema, 'query'),
+  validateRequest(orgClassListQuerySchema, 'query'),
   asyncHandler((req, res) => classController.listClasses(req, res)),
 );
 
