@@ -92,10 +92,10 @@ function assertQuestionShape(
   }
 }
 
-/** Lab id of a terminal question's config, or null for every other question. */
-function terminalLabIdOf(config: Record<string, unknown> | null | undefined): number | null {
-  const terminal = config?.terminal as { labId?: unknown } | undefined;
-  return typeof terminal?.labId === 'number' ? terminal.labId : null;
+/** Image id of a terminal question's config, or null for every other question. */
+function terminalImageIdOf(config: Record<string, unknown> | null | undefined): number | null {
+  const terminal = config?.terminal as { imageId?: unknown } | undefined;
+  return typeof terminal?.imageId === 'number' ? terminal.imageId : null;
 }
 
 function crashAudit(
@@ -424,33 +424,25 @@ export class QuizService {
   }
 
   /**
-   * Non-blocking warnings for a terminal question's lab: the lab must exist
-   * (404 `LAB_NOT_FOUND`); a premium lab placed in a free course is flagged.
+   * Terminal question image check: the image must exist (404 `LAB_IMAGE_NOT_FOUND`);
+   * an inactive image is flagged as a non-blocking warning.
    */
   private async terminalLabWarnings(
     moduleId: number,
     config: Record<string, unknown> | null | undefined,
     tx: DbOrTx,
   ): Promise<string[]> {
-    const labId = terminalLabIdOf(config);
-    if (labId === null) {
+    void moduleId;
+    void tx;
+    const imageId = terminalImageIdOf(config);
+    if (imageId === null) {
       return [];
     }
-    const lab = await this.deps.labs.findLabById(labId);
-    if (!lab) {
-      throw new NotFoundError('Lab not found.', [{ code: ERROR_CODES.LAB_NOT_FOUND }]);
+    const image = await this.deps.labs.findImageById(imageId);
+    if (!image) {
+      throw new NotFoundError('Lab image not found.', [{ code: ERROR_CODES.LAB_IMAGE_NOT_FOUND }]);
     }
-    if (!lab.isPremium) {
-      return [];
-    }
-    const courseId = await this.courseIdOfModule(moduleId, tx);
-    const course = await this.deps.repo.findCourseById(courseId, tx);
-    if (course && !course.isPremium) {
-      return [
-        `${lab.labName} is a premium lab, but this course is free. Learners without a premium plan cannot start its terminal.`,
-      ];
-    }
-    return [];
+    return image.isActive ? [] : [`The image ${image.name} is inactive: learners cannot start this terminal until it is reactivated.`];
   }
 
   private async toQuizDetail(quiz: QuizRow, tx: DbOrTx = db): Promise<QuizDetailDto> {

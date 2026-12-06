@@ -22,6 +22,10 @@ vi.mock('../../../src/app/database', () => {
   };
   return { db: { select: (fields?: Record<string, unknown>) => builder(fields) } };
 });
+vi.mock('../../../src/features/content', () => ({
+  contentResourceService: { resolveLabResources: vi.fn() },
+  deleteResourcesForOwner: vi.fn(),
+}));
 vi.mock('../../../src/app/cache/redis', () => ({ redisClient: { set: vi.fn(), eval: vi.fn() } }));
 
 const USER = 7;
@@ -35,7 +39,13 @@ const task = (id: string, extra: Record<string, unknown> = {}) => ({
 });
 
 function specWith(steps: unknown[], completionBonus = 50) {
-  return { version: 2, mode: 'guided', scenario: { intro: 'Scenario intro', setup: ['echo SCENARIO-SETUP'] }, completionBonus, steps };
+  // Questions go to their own task so both task shapes are covered.
+  const isQuestion = (step: unknown) => (step as { kind: string }).kind === 'question';
+  const tasks = [
+    { id: 't1', title: 'Do it', instructions: 'TASK-INSTR', steps: steps.filter((step) => !isQuestion(step)) },
+    { id: 't2', title: 'Answer it', instructions: '', steps: steps.filter(isQuestion) },
+  ].filter((task) => task.steps.length > 0);
+  return { version: 3, mode: 'guided', scenario: { intro: 'Scenario intro', setup: ['echo SCENARIO-SETUP'], verifyBrokenFirst: false }, completionBonus, tasks };
 }
 
 const s1 = task('s1', { hints: [{ id: 'h1', text: 'HINT-ONE' }, { id: 'h2', text: 'HINT-TWO' }] });
@@ -80,11 +90,12 @@ function harness(opts: { steps?: unknown[]; multiplier?: number; completionBonus
   const deps = {
     repo,
     orchestration: {
-      getInstance: vi.fn(async () => ({ terminalWsUrl: 'wss://t/42' })),
+      getInstance: vi.fn(async () => ({ terminalUrl: 'wss://t/42', services: [{ port: 8080, label: 'App', url: 'https://p/svc/8080/' }], status: 'running' })),
       assertReachable: vi.fn(async () => undefined),
     },
     vpn: { releaseAssignmentForUser: vi.fn(async () => undefined) },
     entitlement: { assertLabAccess: vi.fn(async () => undefined) },
+    resources: { resolveLabResources: vi.fn(async () => ({ deck: { fileId: 3, title: 'Deck', source: 'module' }, hasWalkthrough: true })) },
     check: {
       evaluate: vi.fn(async () => ({ passed: true, reason: 'passed' })),
       runSetup: vi.fn(async () => undefined),
@@ -120,6 +131,21 @@ describe('LabStepService.getState', () => {
     expect(state.steps[1].instructions).toBe('INSTR-s2');
     expect(state.steps[1].requiresStage).toBe(true);
     expect(state.steps[0].requiresStage).toBe(false);
+  });
+
+  it('exposes tasks with their step ids, taskId per step, resources and the instance services', async () => {
+    const h = harness();
+    const state = await h.service.getState(USER, LAB);
+    expect(state.tasks).toEqual([
+      { id: 't1', title: 'Do it', instructions: 'TASK-INSTR', stepIds: ['s1', 's2'] },
+      { id: 't2', title: 'Answer it', instructions: '', stepIds: ['s3'] },
+    ]);
+    expect(state.steps.map((step) => step.taskId)).toEqual(['t1', 't1', 't2']);
+    expect(state.resources).toEqual({ deck: { fileId: 3, title: 'Deck', source: 'module' }, hasWalkthrough: true });
+    expect(state.activeInstance).toMatchObject({
+      terminalWsUrl: 'wss://t/42',
+      services: [{ port: 8080, label: 'App', url: 'https://p/svc/8080/' }],
+    });
   });
 
   it('has no current step once every step is passed', async () => {

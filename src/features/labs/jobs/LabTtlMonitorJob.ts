@@ -2,6 +2,7 @@ import { env } from '../../../app/config';
 import { HTTP_STATUS } from '../../../shared/constants';
 import { NotFoundError } from '../../../shared/errors';
 import { logger } from '../../../shared/logger';
+import { jobRunRecorder, OBS_JOB_NAMES } from '../../../shared/observability';
 import { activityLogService } from '../../progress/services/ActivityLogService';
 import type { LabsRepository } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
@@ -49,6 +50,7 @@ export class LabTtlMonitorJob {
       });
     }, this.deps.intervalSeconds * 1000);
     this.timer.unref();
+    jobRunRecorder.schedule(OBS_JOB_NAMES.LAB_TTL_MONITOR, this.deps.intervalSeconds * 1000);
     logger.info(`Lab TTL monitor started (interval: ${this.deps.intervalSeconds}s)`);
   }
 
@@ -59,8 +61,14 @@ export class LabTtlMonitorJob {
     }
   }
 
-  /** One sweep; exposed for tests. */
-  async run(): Promise<number> {
+  /** One sweep (recorded for the observability dashboard); exposed for tests. */
+  run(): Promise<number> {
+    return jobRunRecorder.track(OBS_JOB_NAMES.LAB_TTL_MONITOR, this.deps.intervalSeconds * 1000, () =>
+      this.sweep(),
+    );
+  }
+
+  private async sweep(): Promise<number> {
     const expired = await this.deps.repo.listExpiredInstances();
     let terminated = 0;
     for (const instance of expired) {

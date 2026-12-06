@@ -293,7 +293,8 @@ export const terminalQuestionConfigSchema = z
     guessPenalty: z.number().int().min(0).max(1000).optional(),
     terminal: z
       .object({
-        labId: z.number().int().positive(),
+        /** `lab_images.image_id` the terminal runs. */
+        imageId: z.number().int().positive(),
         mode: z.enum(['answer', 'check']),
         answerFormat: z.enum(['choice', 'text']).nullable().default(null),
         setup: z

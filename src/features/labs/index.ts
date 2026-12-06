@@ -7,7 +7,6 @@ export { aiMentorService } from './services/AiMentorService';
 export { labStepService } from './services/LabStepService';
 export { labCheckService } from './services/LabCheckService';
 export { walkthroughService } from './services/WalkthroughService';
-export { catalogImportService } from './services/CatalogImportService';
 export { trackService } from './services/TrackService';
 export { adminLabService } from './services/AdminLabService';
 export { entitlementService } from './services/EntitlementService';

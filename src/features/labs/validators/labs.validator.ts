@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { httpUrlSchema } from '../../../shared/validators';
-import { labSpecV2Schema, labStepCheckSchema } from './lab-spec.validator';
 
 /**
  * F6 §07 Zod schemas. Learner and admin body schemas are strict where the
@@ -11,18 +10,15 @@ import { labSpecV2Schema, labStepCheckSchema } from './lab-spec.validator';
 
 const regionEnum = z.enum(['US', 'EU', 'ASIA', 'AUSTRALIA', 'SOUTH_AMERICA', 'AFRICA']);
 
-/** Lab step id (`LabStepV2.id`): lowercase letters, digits, "_" or "-". */
+/** Lab step id (`LabStep.id`): lowercase letters, digits, "_" or "-". */
 const stepIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
 
-/**
- * Lab slug: the Labs catalog key `CxxMxxLxx` for container labs (C1), or a
- * lowercase kebab slug for labs that have no catalog entry (Sherlock).
- */
+/** Lab slug: lowercase kebab (auto-generated from the lab name when omitted). */
 const labSlugSchema = z
   .string()
   .min(3)
   .max(100)
-  .regex(/^(?:[a-z0-9-]+|C\d{2}M\d{2}L\d{2})$/, 'Use a catalog slug such as C01M03L01 or lowercase letters, numbers and "-".');
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Use lowercase letters, numbers and single "-".');
 
 export const labIdParamSchema = z
   .object({ labId: z.coerce.number().int().positive() })
@@ -107,15 +103,6 @@ export const clearSessionSchema = z
   })
   .strip();
 
-/** LAB-16 / LAB-17 (`flagValues` is gone: steps live in the v2 spec). */
-const proLabConfigSchema = z
-  .object({
-    networkIpRange: z.string().max(64).optional(),
-    totalMachines: z.number().int().min(1),
-    requiredRootCount: z.number().int().min(1),
-  })
-  .strip();
-
 const sherlockConfigSchema = z
   .object({
     evidenceFileUrl: httpUrlSchema.optional(),
@@ -129,26 +116,31 @@ const sherlockConfigSchema = z
   })
   .strip();
 
+/** Per-lab overrides of the image defaults (engine bounds, contract §5). */
+const cpuCoresSchema = z.number().int().min(1).max(8);
+const ramMbSchema = z.number().int().min(256).max(16384);
+const walkthroughMdSchema = z.string().max(500_000);
+
 export const createLabSchema = z
   .object({
     labName: z.string().min(3).max(100),
-    slug: labSlugSchema,
-    description: z.string().max(5000).optional(),
+    slug: labSlugSchema.optional(),
+    description: z.string().max(5000).nullable().optional(),
     difficultyId: z.number().int().positive(),
-    categoryId: z.number().int().positive().optional(),
-    labType: z.enum(['pro_lab', 'sherlock', 'vip_lab']),
+    categoryId: z.number().int().positive().nullable().optional(),
+    labType: z.enum(['pro_lab', 'sherlock', 'vip_lab']).default('pro_lab'),
     isPremium: z.boolean().default(false),
     estimatedHours: z.number().int().min(0).default(0),
-    networkDiagramUrl: httpUrlSchema.optional(),
-    proLabConfig: proLabConfigSchema.optional(),
+    networkDiagramUrl: httpUrlSchema.nullable().optional(),
+    imageId: z.number().int().positive().nullable().optional(),
+    cpuCores: cpuCoresSchema.nullable().optional(),
+    ramMb: ramMbSchema.nullable().optional(),
+    walkthroughMd: walkthroughMdSchema.nullable().optional(),
     sherlockConfig: sherlockConfigSchema.optional(),
-    /** Optional initial step spec (kept for API completeness; the FE imports from the catalog). */
-    spec: labSpecV2Schema.optional(),
+    /** Validated again by the service with `labSpecV3Schema` (so 422 carries LAB_SPEC_INVALID with the issues). */
+    spec: z.unknown().optional(),
   })
   .strip()
-  .refine((data) => data.labType !== 'pro_lab' || data.proLabConfig !== undefined, {
-    message: 'proLabConfig is required for pro_lab labs.',
-  })
   .refine((data) => data.labType !== 'sherlock' || data.sherlockConfig !== undefined, {
     message: 'sherlockConfig is required for sherlock labs.',
   });
@@ -163,8 +155,22 @@ export const updateLabSchema = z
     isPremium: z.boolean().optional(),
     estimatedHours: z.number().int().min(0).optional(),
     networkDiagramUrl: httpUrlSchema.nullable().optional(),
-    proLabConfig: proLabConfigSchema.nullable().optional(),
+    imageId: z.number().int().positive().nullable().optional(),
+    cpuCores: cpuCoresSchema.nullable().optional(),
+    ramMb: ramMbSchema.nullable().optional(),
+    walkthroughMd: walkthroughMdSchema.nullable().optional(),
     sherlockConfig: sherlockConfigSchema.nullable().optional(),
+    spec: z.unknown().optional(),
+  })
+  .strip();
+
+/** `?confirm=1` on a save that affects labs with live instances (409 `LAB_IN_USE` without it). */
+export const confirmQuerySchema = z
+  .object({
+    confirm: z
+      .enum(['1', 'true', '0', 'false'])
+      .optional()
+      .transform((value) => value === '1' || value === 'true'),
   })
   .strip();
 
@@ -175,17 +181,10 @@ export const publishLabSchema = z
   })
   .strip();
 
-/** Admin: `POST /admin/labs/import` (C1/C2). */
-export const importCatalogLabSchema = z
-  .object({
-    slug: z.string().regex(/^C\d{2}M\d{2}L\d{2}$/),
-  })
-  .strict();
-
 /** Admin: `PUT /admin/labs/:labId/spec`. */
 export const saveLabSpecSchema = z
   .object({
-    spec: labSpecV2Schema,
+    spec: z.unknown().refine((value) => value !== undefined, 'spec is required.'),
   })
   .strict();
 
@@ -196,20 +195,13 @@ export const validateLabSpecSchema = z
   })
   .strict();
 
-/**
- * Admin: `POST /admin/labs/:labId/test-check`. Exactly one of `stepId`
- * (evaluates the saved spec) or `check` (a draft check).
- */
-export const testCheckSchema = z
+/** Admin: `POST /admin/labs/:labId/test-run` (runs the setup chain up to `stepId`, then its check). */
+export const testRunSchema = z
   .object({
-    instanceId: z.number().int().positive(),
-    stepId: stepIdSchema.optional(),
-    check: labStepCheckSchema.optional(),
+    stepId: stepIdSchema,
+    reset: z.boolean().optional(),
   })
-  .strict()
-  .refine((value) => (value.stepId === undefined) !== (value.check === undefined), {
-    message: 'Provide exactly one of stepId or check.',
-  });
+  .strict();
 
 /** Admin: `POST /admin/tracks/:trackId/content` (append a course to the track). */
 export const trackContentAttachSchema = z
@@ -279,16 +271,6 @@ export const labInstancesQuerySchema = z
 export const adminTerminateBodySchema = z
   .object({
     reason: z.string().max(500).optional(),
-  })
-  .strip();
-
-/** Admin: `GET /admin/labs/catalog?unusedOnly=true|false`. */
-export const catalogQuerySchema = z
-  .object({
-    unusedOnly: z
-      .enum(['true', 'false'])
-      .default('false')
-      .transform((value) => value === 'true'),
   })
   .strip();
 

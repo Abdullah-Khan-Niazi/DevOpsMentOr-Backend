@@ -18,7 +18,10 @@
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
-    "db:seed": "tsx scripts/seed.ts"
+    "db:seed": "tsx scripts/seed.ts",
+    "db:seed:curriculum": "tsx scripts/seed-curriculum.ts",
+    "db:sync:access": "tsx scripts/sync-access-control.ts",
+    "r2:cors": "tsx scripts/r2-cors.ts"
   },
   "keywords": [
     "nodejs",

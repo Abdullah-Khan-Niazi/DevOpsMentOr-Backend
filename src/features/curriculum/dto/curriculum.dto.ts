@@ -72,7 +72,7 @@ export interface ModuleDto {
   estimatedMinutes: number;
   lessonCount: number;
   isPublished: boolean;
-  /** Module slide deck URL (C§11.2); null when slides are disabled. */
+  /** Presigned URL of the module's deck (content resources); null when the module has no deck. */
   slidesUrl: string | null;
   createdAt: string;
   updatedAt: string;
@@ -118,7 +118,9 @@ export interface AdminModuleItemDto extends ModuleItemDto {
   isPublished: boolean;
   lab: (ModuleItemDto['lab'] & {
     isActive: boolean;
-    specStatus: 'v2' | 'legacy' | 'missing' | 'invalid';
+    specStatus: 'v3' | 'missing' | 'invalid';
+    /** `isLabReady`: valid v3 spec, image set and active (activation/attach/publish gate). */
+    ready: boolean;
   }) | null;
   quiz: (ModuleItemDto['quiz'] & {
     isPublished: boolean;
@@ -137,7 +139,7 @@ export interface LessonDto {
   slug: string | null;
   /** Module slug `CxxMxx` of the module the item belongs to. */
   moduleSlug: string | null;
-  /** Module slide deck URL for the item's module (C§11.2). */
+  /** Presigned URL of the item's module deck; null when the module has no deck. */
   slidesUrl: string | null;
   kind: ModuleItemKind;
   /** Lab item: the lab definition. Null for lesson and quiz items. */
@@ -181,7 +183,7 @@ export interface AnswerDto {
  * appear only in admin payloads; learner shaping strips them (B3).
  */
 export interface TerminalQuestionConfigDto {
-  labId: number;
+  imageId: number;
   mode: 'answer' | 'check';
   answerFormat: 'choice' | 'text' | null;
   setup: string[];
@@ -236,31 +238,6 @@ export interface LearnerCourseDetailDto {
   course: CourseDto;
   modules: ModuleDto[];
   access: CourseAccessDto;
-}
-
-export interface CourseResourceFileDto {
-  id: string;
-  title: string;
-  kind: 'slides' | 'resource';
-  fileName: string;
-  url: string;
-  downloadUrl: string;
-  expiresAt: string;
-}
-
-export interface CourseWalkthroughResourceDto {
-  labId: number;
-  moduleId: number;
-  moduleTitle: string;
-  slug: string;
-  title: string;
-}
-
-export interface CourseResourcesDto {
-  courseId: number;
-  slides: CourseResourceFileDto | null;
-  files: CourseResourceFileDto[];
-  walkthroughs: CourseWalkthroughResourceDto[];
 }
 
 /** ── §02 consumable snapshots (emitted for F5/F6/F7/F9) ────────────── */

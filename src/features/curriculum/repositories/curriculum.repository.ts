@@ -8,6 +8,7 @@ import {
   challengeTags,
   classAssignments,
   difficultyLevels,
+  labImages,
   labs,
   lessons,
   modules,
@@ -124,6 +125,9 @@ export interface ModuleItemLabRef {
   estimatedHours: number;
   isPremium: boolean;
   isActive: boolean;
+  /** Toolchain image of the lab and whether it is active (readiness input, see `isLabReady`). */
+  imageId: number | null;
+  imageIsActive: boolean | null;
   flagValues: unknown;
 }
 
@@ -249,6 +253,8 @@ const itemSelect = {
   labIsPremium: labs.isPremium,
   labEstimatedHours: labs.estimatedHours,
   labDifficultyName: difficultyLevels.name,
+  labImageId: labs.imageId,
+  labImageIsActive: labImages.isActive,
   labFlagValues: proLabs.flagValues,
   quizTitle: quizzes.title,
   quizPassingScore: quizzes.passingScore,
@@ -673,6 +679,7 @@ export class CurriculumRepository {
       .from(lessons)
       .leftJoin(labs, eq(labs.labId, lessons.labId))
       .leftJoin(proLabs, eq(proLabs.labId, labs.labId))
+      .leftJoin(labImages, eq(labImages.imageId, labs.imageId))
       .leftJoin(difficultyLevels, eq(difficultyLevels.difficultyId, labs.difficultyId))
       .leftJoin(quizzes, eq(quizzes.quizId, lessons.quizId))
       .where(where)
@@ -714,6 +721,8 @@ export class CurriculumRepository {
           estimatedHours: row.labEstimatedHours ?? 0,
           isPremium: row.labIsPremium ?? false,
           isActive: row.labIsActive ?? false,
+          imageId: row.labImageId,
+          imageIsActive: row.labImageIsActive === null ? null : Boolean(row.labImageIsActive),
           flagValues: row.labFlagValues,
         }
         : null,

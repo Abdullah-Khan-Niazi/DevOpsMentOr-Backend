@@ -1,4 +1,4 @@
-import type { LabMode, LabSpecIssue, LabSpecV2, LabStepKind } from './lab-spec.dto';
+import type { LabMode, LabSpecIssue, LabSpecV3, LabStepKind } from './lab-spec.dto';
 
 /**
  * F6 response DTOs. All dates are ISO strings. Mirrors the contract §05
@@ -42,9 +42,31 @@ export interface SherlockDetailDto {
   requiredCorrectAnswers: number;
 }
 
+/** A running environment's web service (`services` of the engine response). */
+export interface LabServiceDto {
+  port: number;
+  label: string;
+  url: string;
+}
+
+/** Learner-visible task: its steps are referenced by id (`stepIds` in spec order). */
+export interface LearnerLabTaskDto {
+  id: string;
+  title: string;
+  instructions: string;
+  stepIds: string[];
+}
+
+/** Resolved by `contentResourceService.resolveLabResources` (lab, then module, then course deck). */
+export interface LabResourcesDto {
+  deck: { fileId: number; title: string; source: 'lab' | 'module' | 'course' } | null;
+  hasWalkthrough: boolean;
+}
+
 /** One step of a lab as shown before starting it (no instructions, hints or checks). */
 export interface LabStepSummaryDto {
   stepId: string;
+  taskId: string;
   position: number;
   title: string;
   kind: LabStepKind;
@@ -65,7 +87,9 @@ export interface LabDetailDto extends LabDto {
   stepCount: number;
   /** Sum of step points plus the completion bonus. */
   pointsAvailable: number;
+  tasks: LearnerLabTaskDto[];
   steps: LabStepSummaryDto[];
+  resources: LabResourcesDto;
   sherlock: SherlockDetailDto | null;
 }
 
@@ -75,6 +99,7 @@ export type LabStepStatus = 'locked' | 'current' | 'passed';
 
 export interface LearnerLabStepDto {
   stepId: string;
+  taskId: string;
   position: number;
   title: string;
   kind: LabStepKind;
@@ -105,7 +130,9 @@ export interface LabStepsStateDto {
   labName: string;
   mode: LabMode;
   scenarioIntro: string;
+  tasks: LearnerLabTaskDto[];
   steps: LearnerLabStepDto[];
+  resources: LabResourcesDto;
   currentStepId: string | null;
   completedAt: string | null;
   /** Scaled completion bonus (`spec.completionBonus` times the difficulty multiplier). */
@@ -123,6 +150,7 @@ export interface LabStepsStateDto {
     status: LabInstanceStatus;
     expiresAt: string | null;
     terminalWsUrl: string | null;
+    services: LabServiceDto[];
   } | null;
   /** The learner's active instance of ANOTHER lab (the frontend offers to end it). */
   otherActiveInstance: { instanceId: number; labId: number; labName: string } | null;
@@ -195,7 +223,9 @@ export interface ProvisionInstanceDto {
   hostname: string | null;
   assignedIp: string | null;
   sshPort: number;
+  /** The engine's `terminalUrl` (the field keeps its historical name). */
   terminalWsUrl: string;
+  services: LabServiceDto[];
   expiresAt: string;
   vpnAssignment: {
     ovpnConfigUrl: string | null;
@@ -218,6 +248,7 @@ export interface ActiveInstanceDto {
   startedAt: string;
   expiresAt: string | null;
   terminalWsUrl: string | null;
+  services: LabServiceDto[];
 }
 
 export interface StopInstanceDto {
@@ -325,8 +356,8 @@ export interface TrackProgressDto {
   items: TrackProgressItemDto[];
 }
 
-/** Readiness of a lab's stored step spec (`parseLabSpec` outcome). */
-export type LabSpecStatus = 'v2' | 'legacy' | 'missing' | 'invalid';
+/** Readiness of a lab's stored spec (`parseLabSpec` outcome kind). */
+export type LabSpecStatus = 'v3' | 'missing' | 'invalid';
 
 /** Where a lab is used and whether learners have touched it. */
 export interface AdminLabUsageDto {
@@ -354,8 +385,17 @@ export interface AdminLabDto {
   isPremium: boolean;
   estimatedHours: number;
   networkDiagramUrl: string | null;
+  imageId: number | null;
+  imageName: string | null;
+  /** Per-lab overrides (null = use the image default). */
+  cpuCores: number | null;
+  ramMb: number | null;
+  hasWalkthrough: boolean;
   specStatus: LabSpecStatus;
+  taskCount: number;
   stepCount: number;
+  /** `isLabReady`: valid v3 spec AND image set AND image active. */
+  ready: boolean;
   usage: AdminLabUsageDto;
   createdAt: string;
   updatedAt: string;
@@ -363,8 +403,33 @@ export interface AdminLabDto {
 
 /** Admin lab detail: the FULL spec including server-only fields (admin only). */
 export interface AdminLabDetailDto extends AdminLabDto {
-  spec: LabSpecV2 | null;
+  /** The stored v3 spec (tasks only, no derived flat steps). */
+  spec: LabSpecV3 | null;
   specIssues: LabSpecIssue[];
+  walkthroughMd: string | null;
+}
+
+/** Save/update response: the lab plus authoring warnings and the number of live instances the save affects. */
+export interface AdminLabSaveDto {
+  lab: AdminLabDetailDto;
+  warnings: string[];
+  liveInstances: number;
+}
+
+/** `GET /admin/labs/:labId/export`: `lab` is the seed `lab.json` (contract §7). */
+export interface AdminLabExportDto {
+  lab: {
+    slug: string;
+    title: string;
+    description: string;
+    difficulty: string;
+    estimatedHours: number;
+    image: string | null;
+    cpuCores?: number;
+    ramMb?: number;
+    spec: LabSpecV3 | null;
+  };
+  walkthroughMd: string | null;
 }
 
 /** Learner walkthrough (`lab-guide.md` from the Labs catalog), markdown stored verbatim. */
@@ -374,35 +439,23 @@ export interface LabWalkthroughDto {
   markdown: string;
 }
 
-/** Labs catalog entry (CxxMxxLxx) for the admin import picker. Never carries commands, hints or answers. */
-export interface CatalogLabDto {
-  slug: string;
-  courseSlug: string;
-  moduleSlug: string;
-  moduleTitle: string;
-  manifestLabId: number;
-  title: string;
-  description: string;
-  difficulty: string;
-  category: string;
-  estimatedHours: number;
-  dockerImage: string;
-  stepCount: number;
-  steps: Array<{ id: string; title: string; kind: LabStepKind }>;
-  /** `labs.lab_id` with the same slug, when already imported. */
-  importedLabId: number | null;
-  isUsed: boolean;
-}
-
-/** Admin test-check output. `stdout`/`stderr` are truncated and never persisted. */
-export interface AdminCheckResultDto {
+/** Admin test-run outcome. `output` (stdout then stderr) is truncated and never persisted. */
+export interface AdminTestRunDto {
   passed: boolean;
   reason: 'passed' | 'not_passed' | 'timeout';
+  /** Truncated check output (stdout, then stderr). Empty for http checks. */
+  output: string;
   exitCode: number | null;
   statusCode: number | null;
   durationMs: number;
-  stdout: string;
-  stderr: string;
+  /** Ids of the steps whose `setup` ran in this call, in order (steps without setup commands are omitted). */
+  ranSetupFor: string[];
+  stepId: string;
+  instanceId: number;
+  /** True when the environment was (re)provisioned for this call, so `scenario.setup` ran. */
+  fresh: boolean;
+  terminalWsUrl: string;
+  services: LabServiceDto[];
 }
 
 /** Admin track row (contracts §6.2). `totalLabs` is computed server side. */
@@ -435,16 +488,6 @@ export interface AdminTrackDetailDto extends AdminTrackDto {
   content: AdminTrackContentDto[];
 }
 
-/**
- * Pro-lab infrastructure config. Steps live in the v2 spec (`PUT /admin/labs/:labId/spec`),
- * which also rewrites `requiredRootCount = steps.length` and `totalMachines = 1` on save.
- */
-export interface ProLabConfigDto {
-  networkIpRange: string | null;
-  totalMachines: number;
-  requiredRootCount: number;
-}
-
 /** Sherlock config payload. `answers` are write-only (never serialized). */
 export interface SherlockConfigDto {
   evidenceFileUrl: string | null;
@@ -457,18 +500,23 @@ export interface SherlockConfigDto {
 
 export interface CreateLabInput {
   labName: string;
-  slug: string;
+  /** Generated from the name (kebab, unique) when omitted. */
+  slug?: string;
   description: string | null;
   difficultyId: number;
   categoryId: number | null;
+  /** Defaults to `pro_lab`; `sherlock` labs have no image or spec. */
   labType: LabType;
   isPremium: boolean;
   estimatedHours: number;
   networkDiagramUrl: string | null;
-  proLabConfig: ProLabConfigDto | null;
+  imageId: number | null;
+  cpuCores: number | null;
+  ramMb: number | null;
+  walkthroughMd: string | null;
   sherlockConfig: SherlockConfigDto | null;
-  /** Optional initial step spec (validated with `labSpecV2Schema`). */
-  spec?: LabSpecV2;
+  /** Optional initial spec (re-validated with `labSpecV3Schema`). */
+  spec?: unknown;
 }
 
 export interface UpdateLabInput {
@@ -480,8 +528,13 @@ export interface UpdateLabInput {
   isPremium?: boolean;
   estimatedHours?: number;
   networkDiagramUrl?: string | null;
-  proLabConfig?: ProLabConfigDto | null;
+  imageId?: number | null;
+  cpuCores?: number | null;
+  ramMb?: number | null;
+  walkthroughMd?: string | null;
   sherlockConfig?: SherlockConfigDto | null;
+  /** Replaces the spec (re-validated with `labSpecV3Schema`). */
+  spec?: unknown;
 }
 
 export interface TrackContentInput {

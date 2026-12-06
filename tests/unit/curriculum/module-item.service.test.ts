@@ -15,15 +15,22 @@ type Fn = ReturnType<typeof vi.fn>;
 const actor = { userId: 9, ipAddress: '127.0.0.1', userAgent: 'vitest' };
 
 const validSpec = {
-  version: 2,
+  version: 3,
   mode: 'guided',
   scenario: { intro: '', setup: [] },
   completionBonus: 50,
-  steps: [
+  tasks: [
     {
-      id: 's1', title: 'Step', instructions: 'Do it', kind: 'task', setup: [],
-      check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } },
-      hints: [], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+      id: 't1',
+      title: 'Task',
+      instructions: 'Do it',
+      steps: [
+        {
+          id: 't1-s1', title: 'Step', instructions: 'Do it', kind: 'task', setup: [],
+          check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } },
+          hints: [], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+        },
+      ],
     },
   ],
 };
@@ -64,17 +71,17 @@ function makeRepo() {
   };
 }
 
-function makeService(repoOverrides: Record<string, Fn> = {}, lab: unknown = { labId: 5, labName: 'Linux Basics' }) {
+function makeService(repoOverrides: Record<string, Fn> = {}, lab: unknown = { labId: 5, labName: 'Linux Basics', imageId: 3, imageIsActive: true }, flagValues: unknown = validSpec) {
   const repo = { ...makeRepo(), ...repoOverrides };
   const audit = { record: vi.fn(async () => undefined) };
-  const labs = { findLabById: vi.fn(async () => lab) };
+  const labs = { findLabById: vi.fn(async () => lab), findProLabByLabId: vi.fn(async () => ({ flagValues })) };
   const service = new ModuleItemService({ repo, audit, labs } as unknown as ModuleItemServiceDeps);
   return { service, repo, audit, labs };
 }
 
 const labItem = (overrides: Record<string, unknown> = {}) => itemRow({
   kind: 'lab', labId: 5,
-  lab: { labId: 5, slug: 'lab', labName: 'Linux Basics', difficultyName: 'Easy', estimatedHours: 1, isPremium: false, isActive: true, flagValues: validSpec },
+  lab: { labId: 5, slug: 'lab', labName: 'Linux Basics', difficultyName: 'Easy', estimatedHours: 1, isPremium: false, isActive: true, imageId: 3, imageIsActive: true, flagValues: validSpec },
   ...overrides,
 });
 
@@ -118,6 +125,17 @@ describe('ModuleItemService.createItem', () => {
     const missing = makeService({}, null);
     await expect(missing.service.createItem(actor, 10, { kind: 'lab', labId: 99 })).rejects.toMatchObject({ statusCode: 404 });
     expect(missing.repo.createLabItem).not.toHaveBeenCalled();
+  });
+
+  it('refuses to attach a lab that is not ready (no spec, no image or inactive image) with LAB_NOT_READY', async () => {
+    const noSpec = makeService({}, undefined, null);
+    await expect(noSpec.service.createItem(actor, 10, { kind: 'lab', labId: 5 })).rejects.toMatchObject({ statusCode: 409, errors: [{ code: 'LAB_NOT_READY' }] });
+    const noImage = makeService({}, { labId: 5, labName: 'Linux Basics', imageId: null, imageIsActive: null });
+    await expect(noImage.service.createItem(actor, 10, { kind: 'lab', labId: 5 })).rejects.toMatchObject({ errors: [{ code: 'LAB_NOT_READY' }] });
+    const inactive = makeService({}, { labId: 5, labName: 'Linux Basics', imageId: 3, imageIsActive: false });
+    await expect(inactive.service.createItem(actor, 10, { kind: 'lab', labId: 5 })).rejects.toMatchObject({ errors: [{ code: 'LAB_NOT_READY' }] });
+    expect(noSpec.repo.createLabItem).not.toHaveBeenCalled();
+    expect(noImage.repo.createLabItem).not.toHaveBeenCalled();
   });
 
   it('creates a quiz item with its quiz in one transaction', async () => {
@@ -230,12 +248,14 @@ describe('ModuleItemService.publishItem', () => {
     expect(repo.setLessonPublished).toHaveBeenCalledWith(20, false, expect.anything());
   });
 
-  it('refuses a lab item whose lab is inactive or has no v2 spec (LAB_NOT_READY)', async () => {
+  it('refuses a lab item whose lab is inactive has no valid spec or has no active image (LAB_NOT_READY)', async () => {
     const inactive = labItem();
     (inactive.lab as { isActive: boolean }).isActive = false;
     const noSpec = labItem();
     (noSpec.lab as { flagValues: unknown }).flagValues = null;
-    for (const row of [inactive, noSpec]) {
+    const noImage = labItem();
+    (noImage.lab as { imageIsActive: boolean }).imageIsActive = false;
+    for (const row of [inactive, noSpec, noImage]) {
       const { service, repo } = makeService({ findItemById: vi.fn(async () => row) });
       await expect(service.publishItem(actor, 20, true)).rejects.toBeInstanceOf(ConflictError);
       expect(repo.setLessonPublished).not.toHaveBeenCalled();

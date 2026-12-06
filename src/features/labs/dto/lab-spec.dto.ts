@@ -1,7 +1,7 @@
 /**
- * Lab step spec v2, stored verbatim in `pro_labs.flag_values` (contracts §2).
+ * Lab spec v3, stored verbatim in `pro_labs.flag_values` (contracts §2).
  *
- * The spec is the single source of a lab's ordered steps, instructions,
+ * The spec is the single source of a lab's ordered tasks and steps, instructions,
  * hints and server-side checks. Fields marked "server only" (`check`,
  * `setup`, `answer`, `scenario.setup`, unrevealed `hints`) are NEVER
  * serialized to learners: learner DTOs are built field by field from it.
@@ -63,7 +63,7 @@ export interface LabHint {
   text: string;
 }
 
-export interface LabStepV2 {
+export interface LabStep {
   id: string;
   title: string;
   /** Markdown, stored verbatim; the frontend sanitizes on render. */
@@ -87,14 +87,36 @@ export interface LabStepV2 {
   guessPenalty: number;
 }
 
-export interface LabSpecV2 {
-  version: 2;
+/** A step of the derived flat list: the step plus the id of the task that owns it. */
+export interface LabStepFlat extends LabStep {
+  taskId: string;
+}
+
+export interface LabTask {
+  id: string;
+  /** One line, at most 120 characters. */
+  title: string;
+  /** Markdown, may be empty. */
+  instructions: string;
+  /** 1..20 steps. */
+  steps: LabStep[];
+}
+
+/** The spec exactly as stored in `pro_labs.flag_values`. */
+export interface LabSpecV3 {
+  version: 3;
   mode: LabMode;
   /** `setup` is server only. */
-  scenario: { intro: string; setup: string[] };
+  scenario: { intro: string; setup: string[]; verifyBrokenFirst: boolean };
   /** Awarded once per lab when every step passed (0..10000, default 50), scaled by the multiplier. */
   completionBonus: number;
-  steps: LabStepV2[];
+  /** 1..20 tasks, at most 100 steps in total, step ids unique across the lab. */
+  tasks: LabTask[];
+}
+
+/** `LabSpecV3` plus the derived flat step list that step-level code (progress, hints, scoring) uses. */
+export interface LabSpec extends LabSpecV3 {
+  steps: LabStepFlat[];
 }
 
 export interface LabSpecIssue {
@@ -104,10 +126,8 @@ export interface LabSpecIssue {
 
 /** Outcome of reading a stored `flag_values` value (`parseLabSpec`). */
 export type ParsedLabSpec =
-  | { kind: 'v2'; spec: LabSpecV2 }
-  /** Pre-v2 `{ checkpointId: assertionGroupId }` map: not runnable (LAB_NOT_READY). */
-  | { kind: 'legacy' }
+  | { kind: 'v3'; spec: LabSpec }
   /** NULL / absent: not runnable (LAB_NOT_READY). */
   | { kind: 'missing' }
-  /** Stored value fails validation (LAB_MISCONFIGURED). */
+  /** Stored value fails validation, including any pre-v3 shape (LAB_MISCONFIGURED). */
   | { kind: 'invalid'; issues: LabSpecIssue[] };

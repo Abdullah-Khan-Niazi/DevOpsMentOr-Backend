@@ -11,12 +11,13 @@ import { progressCompletionHooks } from '../../progress/services/progress-comple
 import { awardService, type AwardService } from '../../gamification/services/award.service';
 import { awardKeys, escapeLike, parseAwardKey, type AwardKind } from '../../gamification/config/award-keys';
 import { gamificationService, type GamificationService } from '../../gamification/services/gamification.service';
-import type { LabSpecV2, LabStepV2 } from '../dto/lab-spec.dto';
+import type { LabSpec, LabStepFlat } from '../dto/lab-spec.dto';
 import type {
   HintRevealResultDto,
   LabStepCheckReason,
   LabStepCheckResultDto,
   LabStepStageResultDto,
+  LabResourcesDto,
   LabStepStatus,
   LabStepsStateDto,
   LearnerLabStepDto,
@@ -31,6 +32,7 @@ import type { LabCheckService } from './LabCheckService';
 import { labCheckService, normalizeAnswer, scalePoints } from './LabCheckService';
 import type { InstanceRow, LabActivityRow, LabRow, LabsRepository } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
+import { contentResourceService } from '../../content';
 import { parseLabSpec } from '../validators/lab-spec.validator';
 
 /**
@@ -80,6 +82,7 @@ export interface LabStepServiceDeps {
   orchestration: Pick<ContainerOrchestrationAdapter, 'getInstance'> &
     Partial<Pick<ContainerOrchestrationAdapter, 'assertReachable'>>;
   entitlement: Pick<EntitlementService, 'assertLabAccess'>;
+  resources: { resolveLabResources(labId: number): Promise<LabResourcesDto> };
   vpn?: Pick<VpnService, 'releaseAssignmentForUser'>;
   check: Pick<LabCheckService, 'evaluate' | 'runSetup' | 'readHistoryCount'>;
   award: Pick<AwardService, 'withUserLock' | 'apply' | 'balance'>;
@@ -94,6 +97,7 @@ function defaultDeps(): LabStepServiceDeps {
     repo: labsRepository,
     orchestration: containerOrchestrationAdapter,
     entitlement: entitlementService,
+    resources: contentResourceService,
     vpn: vpnService,
     check: labCheckService,
     award: awardService,
@@ -104,10 +108,10 @@ function defaultDeps(): LabStepServiceDeps {
   };
 }
 
-/** Loaded lab: active, accessible, with a runnable v2 spec. */
+/** Loaded lab: active, accessible, with a runnable v3 spec. */
 interface LabContext {
   lab: LabRow;
-  spec: LabSpecV2;
+  spec: LabSpec;
   multiplier: number;
 }
 
@@ -143,7 +147,7 @@ function stepNotFound(): NotFoundError {
   return new NotFoundError('Step not found.', [{ code: ERROR_CODES.STEP_NOT_FOUND }]);
 }
 
-function findStep(spec: LabSpecV2, stepId: string): LabStepV2 {
+function findStep(spec: LabSpec, stepId: string): LabStepFlat {
   const step = spec.steps.find((candidate) => candidate.id === stepId);
   if (!step) {
     throw stepNotFound();
@@ -202,7 +206,7 @@ function buildProgress(rows: LabActivityRow[]): LabProgress {
 }
 
 /** Status of every step: passed, the first unpassed step is current, the rest are locked. */
-function computeStatuses(steps: LabStepV2[], passedAt: Map<string, Date>): Map<string, LabStepStatus> {
+function computeStatuses(steps: LabStepFlat[], passedAt: Map<string, Date>): Map<string, LabStepStatus> {
   const statuses = new Map<string, LabStepStatus>();
   let currentFound = false;
   for (const step of steps) {
@@ -240,11 +244,11 @@ function resultMessage(reason: LabStepCheckReason): string {
   }
 }
 
-function requiresStage(step: LabStepV2): boolean {
+function requiresStage(step: LabStepFlat): boolean {
   return step.setup.length > 0 || step.kind === 'question';
 }
 
-function nextUnpassedStepId(steps: LabStepV2[], passedAt: Map<string, Date>): string | null {
+function nextUnpassedStepId(steps: LabStepFlat[], passedAt: Map<string, Date>): string | null {
   return steps.find((step) => !passedAt.has(step.id))?.id ?? null;
 }
 
@@ -253,7 +257,7 @@ function magnitude(pointsChange: number): number {
   return Math.abs(pointsChange);
 }
 
-function countUnrevealed(step: LabStepV2, revealed: Set<string>): number {
+function countUnrevealed(step: LabStepFlat, revealed: Set<string>): number {
   return step.hints.filter((hint) => !revealed.has(hint.id)).length;
 }
 
@@ -318,6 +322,7 @@ export class LabStepService {
       }
     }
 
+    const resources = await this.deps.resources.resolveLabResources(labId);
     const steps: LearnerLabStepDto[] = spec.steps.map((step, index) => {
       const status = statuses.get(step.id) ?? 'locked';
       const revealedIds = progress.revealedHintIds.get(step.id) ?? new Set<string>();
@@ -325,6 +330,7 @@ export class LabStepService {
       const isQuestion = step.kind === 'question';
       return {
         stepId: step.id,
+        taskId: step.taskId,
         position: index + 1,
         title: step.title,
         kind: step.kind,
@@ -379,7 +385,14 @@ export class LabStepService {
       labName: lab.labName,
       mode: spec.mode,
       scenarioIntro: spec.scenario.intro,
+      tasks: spec.tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        instructions: task.instructions,
+        stepIds: task.steps.map((step) => step.id),
+      })),
       steps,
+      resources,
       currentStepId: spec.steps.find((step) => statuses.get(step.id) === 'current')?.id ?? null,
       completedAt: progress.completedAt?.toISOString() ?? null,
       completionBonus,
@@ -411,8 +424,8 @@ export class LabStepService {
     userId: number,
     instanceId: number,
     labId: number,
-    spec: LabSpecV2,
-    step: LabStepV2,
+    spec: LabSpec,
+    step: LabStepFlat,
   ): Promise<LabStepStageResultDto> {
     const ids = { userId, labId, instanceId, stepId: step.id };
     const token = randomUUID();
@@ -723,7 +736,7 @@ export class LabStepService {
   /** Runs the step's check (task) or compares the answer (question) outside the user lock. */
   private async evaluate(
     instanceId: number,
-    step: LabStepV2,
+    step: LabStepFlat,
     answer: string | undefined,
     stagedHistoryCount: number,
     ids: Record<string, number | string>,
@@ -770,7 +783,7 @@ export class LabStepService {
     passed: boolean,
     reason: LabStepCheckReason,
     progress: LabProgress,
-    spec: LabSpecV2,
+    spec: LabSpec,
   ): Promise<LabStepCheckResultDto> {
     return {
       stepId,
@@ -881,7 +894,7 @@ export class LabStepService {
       logger.error({ labId, issues: parsed.issues }, 'Stored lab spec failed validation');
       throw new ConflictError('This lab is misconfigured.', [{ code: ERROR_CODES.LAB_MISCONFIGURED }]);
     }
-    if (parsed.kind !== 'v2') {
+    if (parsed.kind !== 'v3') {
       throw new ConflictError('This lab is not ready yet.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
     }
     const multiplier = await this.deps.repo.getPointsMultiplier(labId);
@@ -968,7 +981,8 @@ export class LabStepService {
       instanceId: row.instanceId,
       status: row.status,
       expiresAt: row.expiresAt?.toISOString() ?? null,
-      terminalWsUrl: endpoint.terminalWsUrl ?? null,
+      terminalWsUrl: endpoint.terminalUrl,
+      services: endpoint.services,
     };
   }
 

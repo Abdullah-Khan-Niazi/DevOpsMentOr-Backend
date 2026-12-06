@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContainerOrchestrationAdapter } from '../../../src/features/labs/adapters/container-orchestration.adapter';
-import { AppError, NotFoundError } from '../../../src/shared/errors';
+import { AppError } from '../../../src/shared/errors';
 
 const { loggerMock } = vi.hoisted(() => ({
   loggerMock: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
@@ -82,18 +82,6 @@ describe('ContainerOrchestrationAdapter', () => {
     );
   });
 
-  it('refuses a catalog slug that does not match CxxMxxLxx without sending a request', async () => {
-    await expect(adapter.getCatalogLab('../admin')).rejects.toBeInstanceOf(NotFoundError);
-    await expect(adapter.getCatalogLab('c01m03l01')).rejects.toMatchObject({
-      statusCode: 404,
-      errors: [{ code: 'CATALOG_LAB_NOT_FOUND' }],
-    });
-    await expect(adapter.getCatalogGuide('C01M03')).rejects.toMatchObject({
-      errors: [{ code: 'CATALOG_LAB_NOT_FOUND' }],
-    });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it('sends the bearer key, redirect error policy and a validated exec body', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ exitCode: 0, stdout: 'hello\n' }));
 
@@ -107,40 +95,74 @@ describe('ContainerOrchestrationAdapter', () => {
     expect(JSON.parse(String(init.body))).toEqual({ command: 'echo hello', timeoutMs: 15000 });
   });
 
-  it('creates an instance with labSlug and without any root password', async () => {
+  it('creates an instance from the engine v2 body and maps terminalUrl and services', async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({
-        hostname: 'lab-7',
-        assignedIp: '10.0.0.7',
-        sshPort: 2222,
-        terminalWsUrl: 'http://orchestrator.test:7701',
+        instanceId: 7,
+        status: 'running',
+        terminalUrl: 'http://proxy.test/i/tok/terminal/',
+        services: [{ port: 8080, label: 'App', url: 'http://proxy.test/i/tok/svc/8080/' }],
+        expiresAt: '2026-01-01T00:00:00.000Z',
       }),
     );
-
-    await adapter.createInstance({
-      labId: 3,
-      labSlug: 'C01M03L01',
+    const input = {
       instanceId: 7,
-      ramGb: 2,
+      image: 'devopsmentor/tc-docker:1',
       cpuCores: 2,
-      diskGb: 20,
-    });
+      ramMb: 2048,
+      shellUser: 'root' as const,
+      exposedPorts: [{ port: 8080, label: 'App' }],
+      requiresSysbox: true,
+      ttlSeconds: 3600,
+    };
 
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const endpoint = await adapter.createInstance(input);
+
+    expect(endpoint).toEqual({
+      terminalUrl: 'http://proxy.test/i/tok/terminal/',
+      services: [{ port: 8080, label: 'App', url: 'http://proxy.test/i/tok/svc/8080/' }],
+      expiresAt: '2026-01-01T00:00:00.000Z',
+    });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`${BASE}/instances`);
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-    expect(body).toMatchObject({ labSlug: 'C01M03L01', instanceId: 7 });
+    expect(body).toEqual(input);
     expect(body).not.toHaveProperty('rootPassword');
   });
 
-  it('maps a failed catalog call to 503 CATALOG_UNAVAILABLE and a catalog 404 to null', async () => {
-    fetchMock.mockResolvedValueOnce(new Response('down', { status: 500 }));
-    await expect(adapter.listCatalog()).rejects.toMatchObject({
-      statusCode: 503,
-      errors: [{ code: 'CATALOG_UNAVAILABLE' }],
-    });
+  it('lists engine images (bare array or enveloped) and maps failures to LAB_ENV_UNREACHABLE', async () => {
+    const image = {
+      name: 'python',
+      reference: 'devopsmentor/tc-python:1',
+      toolchain: 'python',
+      shellUser: 'student',
+      exposedPorts: [],
+      requiresSysbox: false,
+      description: 'Python',
+      sizeBytes: 123,
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse([image]));
+    await expect(adapter.listImages()).resolves.toEqual([image]);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, data: [image] }));
+    await expect(adapter.listImages()).resolves.toEqual([image]);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`${BASE}/images`);
 
-    fetchMock.mockResolvedValueOnce(new Response('{"code":"LAB_NOT_FOUND"}', { status: 404 }));
-    await expect(adapter.getCatalogLab('C01M03L01')).resolves.toBeNull();
+    fetchMock.mockResolvedValueOnce(new Response('down', { status: 500 }));
+    await expect(adapter.listImages()).rejects.toMatchObject({
+      statusCode: 503,
+      errors: [{ code: 'LAB_ENV_UNREACHABLE' }],
+    });
+  });
+
+  it('reads the terminal URL and services of a live instance', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ instanceId: 7, status: 'running', terminalUrl: 'http://proxy.test/i/tok/terminal/' }),
+    );
+    await expect(adapter.getInstance(7)).resolves.toEqual({
+      terminalUrl: 'http://proxy.test/i/tok/terminal/',
+      services: [],
+      status: 'running',
+    });
   });
 
   it('checkHealth returns available=true on 200 and assertReachable throws 503 LAB_ENV_UNREACHABLE on outage', async () => {

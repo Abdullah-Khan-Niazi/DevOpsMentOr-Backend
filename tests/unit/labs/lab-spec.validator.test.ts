@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  labSpecV2Schema,
+  labSpecV3Schema,
   labStepCheckSchema,
+  isLabReady,
   labStepSchema,
   lintLabSpec,
   parseLabSpec,
 } from '../../../src/features/labs/validators/lab-spec.validator';
-import type { LabSpecV2 } from '../../../src/features/labs/dto/lab-spec.dto';
+import type { LabSpecV3 } from '../../../src/features/labs/dto/lab-spec.dto';
 
 function taskStep(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -33,46 +34,93 @@ function questionStep(overrides: Record<string, unknown> = {}): Record<string, u
   };
 }
 
-function spec(steps: unknown[], overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { version: 2, mode: 'guided', scenario: {}, steps, ...overrides };
+function task(steps: unknown[], id = 't1'): Record<string, unknown> {
+  return { id, title: `Task ${id}`, steps };
 }
+
+/** Wraps the steps in one task `t1` unless `overrides.tasks` is given. */
+function spec(steps: unknown[], overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { version: 3, mode: 'guided', scenario: {}, tasks: [task(steps)], ...overrides };
+}
+
+const stepsOf = (parsed: { tasks: Array<{ steps: unknown[] }> }) => parsed.tasks[0].steps as Array<Record<string, any>>;
 
 function issuesOf(result: { success: boolean; error?: { issues: Array<{ path: (string | number)[]; message: string }> } }) {
   return (result.error?.issues ?? []).map((issue) => `${issue.path.join('.')}: ${issue.message}`);
 }
 
-describe('labSpecV2Schema', () => {
+describe('labSpecV3Schema', () => {
   it('accepts a minimal spec and applies defaults', () => {
-    const parsed = labSpecV2Schema.parse(spec([taskStep(), questionStep()]));
-    expect(parsed.scenario).toEqual({ intro: '', setup: [] });
-    expect(parsed.steps[0].setup).toEqual([]);
-    expect(parsed.steps[0].check).toMatchObject({ timeoutMs: 15000 });
-    expect(parsed.steps[1].hints).toEqual([]);
-    expect(parsed.steps[1].answer).toEqual({ accepted: ['1234'], normalize: 'trim_lower' });
+    const parsed = labSpecV3Schema.parse(spec([taskStep(), questionStep()]));
+    expect(parsed.scenario).toEqual({ intro: '', setup: [], verifyBrokenFirst: false });
+    expect(parsed.tasks[0].instructions).toBe('');
+    expect(stepsOf(parsed)[0].setup).toEqual([]);
+    expect(stepsOf(parsed)[0].check).toMatchObject({ timeoutMs: 15000 });
+    expect(stepsOf(parsed)[1].hints).toEqual([]);
+    expect(stepsOf(parsed)[1].answer).toEqual({ accepted: ['1234'], normalize: 'trim_lower' });
   });
 
   it('rejects unknown keys at every level (strict)', () => {
-    expect(labSpecV2Schema.safeParse({ ...spec([taskStep()]), extra: 1 }).success).toBe(false);
-    expect(labSpecV2Schema.safeParse(spec([taskStep({ xp: 50 })])).success).toBe(false);
-    expect(labSpecV2Schema.safeParse(spec([taskStep()], { scenario: { intro: '', secret: 'x' } })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse({ ...spec([taskStep()]), extra: 1 }).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep({ xp: 50 })])).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { scenario: { intro: '', secret: 'x' } })).success).toBe(false);
     expect(
       labStepCheckSchema.safeParse({ type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 }, passed: true })
         .success,
     ).toBe(false);
   });
 
-  it('requires version 2, a known mode, and 1..50 steps', () => {
-    expect(labSpecV2Schema.safeParse(spec([taskStep()], { version: 1 })).success).toBe(false);
-    expect(labSpecV2Schema.safeParse(spec([taskStep()], { mode: 'ctf' })).success).toBe(false);
-    expect(labSpecV2Schema.safeParse(spec([])).success).toBe(false);
-    const many = Array.from({ length: 51 }, (_, i) => taskStep({ id: `s${i}` }));
-    expect(labSpecV2Schema.safeParse(spec(many)).success).toBe(false);
-    expect(labSpecV2Schema.safeParse(spec(many.slice(0, 50))).success).toBe(true);
+  it('requires version 3, a known mode, 1..20 tasks and 1..20 steps per task', () => {
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { version: 2 })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { mode: 'ctf' })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([])).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { tasks: [] })).success).toBe(false);
+    const many = Array.from({ length: 21 }, (_, i) => taskStep({ id: `s${i}` }));
+    expect(labSpecV3Schema.safeParse(spec(many)).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec(many.slice(0, 20))).success).toBe(true);
+    const tasks = Array.from({ length: 21 }, (_, i) => task([taskStep({ id: `s${i}` })], `t${i}`));
+    expect(labSpecV3Schema.safeParse(spec([], { tasks })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([], { tasks: tasks.slice(0, 20) })).success).toBe(true);
   });
 
-  it('rejects duplicate step ids', () => {
-    const result = labSpecV2Schema.safeParse(spec([taskStep(), taskStep()]));
-    expect(issuesOf(result)).toContain('steps: Step ids must be unique.');
+  it('limits a lab to 100 steps in total', () => {
+    const tasks = Array.from({ length: 6 }, (_, t) =>
+      task(Array.from({ length: 17 }, (_, i) => taskStep({ id: `t${t}-s${i}` })), `t${t}`),
+    );
+    expect(issuesOf(labSpecV3Schema.safeParse(spec([], { tasks })))).toContain(
+      'tasks: A lab can have at most 100 steps in total.',
+    );
+    const ok = Array.from({ length: 5 }, (_, t) =>
+      task(Array.from({ length: 20 }, (_, i) => taskStep({ id: `t${t}-s${i}` })), `t${t}`),
+    );
+    expect(labSpecV3Schema.safeParse(spec([], { tasks: ok })).success).toBe(true);
+  });
+
+  it('rejects duplicate step ids, also across tasks, and duplicate task ids', () => {
+    expect(issuesOf(labSpecV3Schema.safeParse(spec([taskStep(), taskStep()])))).toContain(
+      'tasks: Step ids must be unique across the lab.',
+    );
+    const across = spec([], { tasks: [task([taskStep()], 't1'), task([taskStep()], 't2')] });
+    expect(issuesOf(labSpecV3Schema.safeParse(across))).toContain('tasks: Step ids must be unique across the lab.');
+    const sameTask = spec([], { tasks: [task([taskStep({ id: 'a' })], 't1'), task([taskStep({ id: 'b' })], 't1')] });
+    expect(issuesOf(labSpecV3Schema.safeParse(sameTask))).toContain('tasks: Task ids must be unique.');
+  });
+
+  it('bounds task titles and instructions', () => {
+    const withTask = (overrides: Record<string, unknown>) =>
+      labSpecV3Schema.safeParse(spec([], { tasks: [{ ...task([taskStep()]), ...overrides }] })).success;
+    expect(withTask({ title: 'two\nlines' })).toBe(false);
+    expect(withTask({ title: 'x'.repeat(121) })).toBe(false);
+    expect(withTask({ instructions: 'x'.repeat(20001) })).toBe(false);
+    expect(withTask({ instructions: 'Read first.' })).toBe(true);
+  });
+
+  it('accepts verifyBrokenFirst for break_fix only', () => {
+    const scenario = { verifyBrokenFirst: true };
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { mode: 'break_fix', scenario })).success).toBe(true);
+    expect(issuesOf(labSpecV3Schema.safeParse(spec([taskStep()], { scenario })))).toContain(
+      'scenario.verifyBrokenFirst: verifyBrokenFirst only applies to break_fix labs.',
+    );
   });
 
   it('validates step and hint ids', () => {
@@ -133,9 +181,9 @@ describe('labSpecV2Schema', () => {
   });
 
   it('bounds scenario intro and setup', () => {
-    expect(labSpecV2Schema.safeParse(spec([taskStep()], { scenario: { intro: 'x'.repeat(20001) } })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { scenario: { intro: 'x'.repeat(20001) } })).success).toBe(false);
     expect(
-      labSpecV2Schema.safeParse(spec([taskStep()], { scenario: { setup: Array.from({ length: 21 }, () => 'true') } }))
+      labSpecV3Schema.safeParse(spec([taskStep()], { scenario: { setup: Array.from({ length: 21 }, () => 'true') } }))
         .success,
     ).toBe(false);
   });
@@ -229,25 +277,36 @@ describe('parseLabSpec', () => {
     expect(parseLabSpec({})).toEqual({ kind: 'missing' });
   });
 
-  it('returns legacy for the old checkpoint -> assertion group map', () => {
-    expect(parseLabSpec({ checkpoint_1_ps: 'lab01-checkpoint-1-ps' })).toEqual({ kind: 'legacy' });
+  it('treats pre-v3 specs and the old checkpoint map as invalid', () => {
+    const v2 = parseLabSpec({ version: 2, mode: 'guided', scenario: {}, steps: [taskStep()] });
+    expect(v2).toEqual({ kind: 'invalid', issues: [{ path: 'version', message: 'Unsupported spec version; expected 3.' }] });
+    expect(parseLabSpec({ checkpoint_1_ps: 'lab01-checkpoint-1-ps' }).kind).toBe('invalid');
   });
 
-  it('returns v2 with defaults applied for a valid spec (also when double-encoded)', () => {
-    const raw = spec([taskStep()]);
+  it('returns v3 with defaults and a derived flat step list carrying taskId (also when double-encoded)', () => {
+    const raw = spec([], {
+      tasks: [task([taskStep({ id: 'a' }), questionStep({ id: 'b' })], 't1'), task([taskStep({ id: 'c' })], 't2')],
+    });
     const parsed = parseLabSpec(raw);
-    expect(parsed.kind).toBe('v2');
-    if (parsed.kind === 'v2') expect(parsed.spec.steps[0].setup).toEqual([]);
-    expect(parseLabSpec(JSON.stringify(raw)).kind).toBe('v2');
+    expect(parsed.kind).toBe('v3');
+    if (parsed.kind === 'v3') {
+      expect(parsed.spec.steps.map((step) => [step.id, step.taskId])).toEqual([
+        ['a', 't1'],
+        ['b', 't1'],
+        ['c', 't2'],
+      ]);
+      expect(parsed.spec.steps[0].setup).toEqual([]);
+      expect(parsed.spec.tasks).toHaveLength(2);
+    }
+    expect(parseLabSpec(JSON.stringify(raw)).kind).toBe('v3');
   });
 
-  it('returns invalid with issues for a broken v2 spec, another version, arrays and scalars', () => {
+  it('returns invalid with issues for a broken spec, arrays and scalars', () => {
     const broken = parseLabSpec(spec([taskStep({ check: undefined })]));
     expect(broken.kind).toBe('invalid');
     if (broken.kind === 'invalid') {
-      expect(broken.issues).toContainEqual({ path: 'steps.0.check', message: 'Task steps need a check.' });
+      expect(broken.issues).toContainEqual({ path: 'tasks.0.steps.0.check', message: 'Task steps need a check.' });
     }
-    expect(parseLabSpec({ version: 3, steps: [] }).kind).toBe('invalid');
     expect(parseLabSpec([1, 2]).kind).toBe('invalid');
     expect(parseLabSpec(42).kind).toBe('invalid');
     expect(parseLabSpec('{not json').kind).toBe('invalid');
@@ -255,17 +314,33 @@ describe('parseLabSpec', () => {
   });
 
   it('never throws', () => {
-    for (const raw of [Symbol('x'), () => 1, new Date(), { version: 2 }, { version: 2, steps: 'x' }]) {
+    for (const raw of [Symbol('x'), () => 1, new Date(), { version: 3 }, { version: 3, tasks: 'x' }]) {
       expect(() => parseLabSpec(raw)).not.toThrow();
     }
   });
 });
 
+describe('isLabReady', () => {
+  const valid = spec([taskStep()]);
+
+  it('is true only for a valid v3 spec with an active image', () => {
+    expect(isLabReady({ flagValues: valid, imageId: 1, imageIsActive: true })).toBe(true);
+  });
+
+  it('is false without an image, with an inactive image, or without a valid v3 spec', () => {
+    expect(isLabReady({ flagValues: valid, imageId: null, imageIsActive: null })).toBe(false);
+    expect(isLabReady({ flagValues: valid, imageId: 1, imageIsActive: false })).toBe(false);
+    expect(isLabReady({ flagValues: null, imageId: 1, imageIsActive: true })).toBe(false);
+    expect(isLabReady({ flagValues: spec([taskStep({ check: undefined })]), imageId: 1, imageIsActive: true })).toBe(false);
+    expect(isLabReady({ flagValues: { version: 2 }, imageId: 1, imageIsActive: true })).toBe(false);
+  });
+});
+
 describe('gamification values on lab steps and spec', () => {
   it('applies authoring defaults for omitted question-step values and the completion bonus', () => {
-    const parsed = labSpecV2Schema.parse(spec([questionStep()]));
+    const parsed = labSpecV3Schema.parse(spec([questionStep()]));
     expect(parsed.completionBonus).toBe(50);
-    expect(parsed.steps[0]).toMatchObject({ hintCost: 5, wrongPenalty: 2, guessPenalty: 5 });
+    expect(stepsOf(parsed)[0]).toMatchObject({ hintCost: 5, wrongPenalty: 2, guessPenalty: 5 });
   });
 
   it('defaults task-step penalties to 0 while keeping the hint cost default', () => {
@@ -276,7 +351,7 @@ describe('gamification values on lab steps and spec', () => {
   it('keeps explicit values', () => {
     const parsed = labStepSchema.parse(questionStep({ hintCost: 0, wrongPenalty: 7, guessPenalty: 0 }));
     expect(parsed).toMatchObject({ hintCost: 0, wrongPenalty: 7, guessPenalty: 0 });
-    expect(labSpecV2Schema.parse(spec([questionStep()], { completionBonus: 0 })).completionBonus).toBe(0);
+    expect(labSpecV3Schema.parse(spec([questionStep()], { completionBonus: 0 })).completionBonus).toBe(0);
   });
 
   it('rejects hint costs outside 0..1000', () => {
@@ -291,8 +366,8 @@ describe('gamification values on lab steps and spec', () => {
   });
 
   it('rejects a completion bonus above 10000', () => {
-    expect(labSpecV2Schema.safeParse(spec([taskStep()], { completionBonus: 10001 })).success).toBe(false);
-    expect(labSpecV2Schema.safeParse(spec([taskStep()], { completionBonus: 10000 })).success).toBe(true);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { completionBonus: 10001 })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { completionBonus: 10000 })).success).toBe(true);
   });
 
   it('rejects the retired generic "penalty" key (strict)', () => {
@@ -302,9 +377,9 @@ describe('gamification values on lab steps and spec', () => {
 
 describe('lintLabSpec', () => {
   it('warns about steps without hints, step setup and zero total points', () => {
-    const parsed = labSpecV2Schema.parse(
+    const parsed = labSpecV3Schema.parse(
       spec([taskStep({ hints: [], points: 0, setup: ['systemctl stop nginx'] }), questionStep({ points: 0 })]),
-    ) as LabSpecV2;
+    ) as LabSpecV3;
     expect(lintLabSpec(parsed)).toEqual([
       'Step step_1 has no hints',
       'Step step_1 setup runs on every stage of a new environment',
@@ -314,11 +389,11 @@ describe('lintLabSpec', () => {
   });
 
   it('returns no warnings for a well-formed spec', () => {
-    expect(lintLabSpec(labSpecV2Schema.parse(spec([taskStep()])) as LabSpecV2)).toEqual([]);
+    expect(lintLabSpec(labSpecV3Schema.parse(spec([taskStep()])) as LabSpecV3)).toEqual([]);
   });
 
   it('warns about a task step with a guess penalty', () => {
-    const parsed = labSpecV2Schema.parse(spec([taskStep({ guessPenalty: 3 })])) as LabSpecV2;
+    const parsed = labSpecV3Schema.parse(spec([taskStep({ guessPenalty: 3 })])) as LabSpecV3;
     expect(lintLabSpec(parsed)).toEqual([
       'Step step_1 has a wrong-answer or guess penalty but is a task step',
     ]);

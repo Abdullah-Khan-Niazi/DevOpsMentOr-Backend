@@ -14,7 +14,7 @@ const ans = (text: string, isCorrect: boolean, answerOrder: number): AnswerInput
 });
 
 const terminalConfig = (terminal: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
-  terminal: { labId: 3, ...terminal },
+  terminal: { imageId: 3, ...terminal },
   ...extra,
 });
 

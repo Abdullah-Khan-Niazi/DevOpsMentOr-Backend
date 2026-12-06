@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
 import dotenv from 'dotenv';
@@ -29,9 +30,9 @@ import {
   users,
 } from '../src/app/database';
 import { redisClient } from '../src/app/cache/redis';
-import { PERMISSIONS, ORG_CONSTANTS, ROLES } from '../src/shared/constants';
+import { ORG_CONSTANTS, ROLES } from '../src/shared/constants';
 import { env } from '../src/app/config';
-import { importCatalogCurriculum } from './seed-module1-labs';
+import { permissionDefinitions, rolePermissionMatrix } from './access-control';
 
 dotenv.config();
 
@@ -46,252 +47,6 @@ dotenv.config();
  * Every seeded account shares one password (SEED_PASSWORD, falling back to
  * SEED_ADMIN_PASSWORD, then a development-only default).
  */
-
-type PermissionDefinition = { name: string; module: string; description: string };
-
-const permissionDefinitions: PermissionDefinition[] = [
-  { name: PERMISSIONS.USERS_READ, module: 'platform', description: 'Read user records' },
-  { name: PERMISSIONS.USERS_CREATE, module: 'platform', description: 'Create user records' },
-  { name: PERMISSIONS.USERS_UPDATE, module: 'platform', description: 'Update user records' },
-  { name: PERMISSIONS.USERS_DELETE, module: 'platform', description: 'Delete user records' },
-  { name: PERMISSIONS.ROLES_READ, module: 'platform', description: 'Read role definitions' },
-  { name: PERMISSIONS.ROLES_CREATE, module: 'platform', description: 'Create role definitions' },
-  { name: PERMISSIONS.ROLES_UPDATE, module: 'platform', description: 'Update role definitions' },
-  { name: PERMISSIONS.ROLES_DELETE, module: 'platform', description: 'Delete role definitions' },
-  { name: PERMISSIONS.PERMISSIONS_READ, module: 'platform', description: 'Read permission definitions' },
-  { name: PERMISSIONS.PERMISSIONS_MANAGE, module: 'platform', description: 'Manage permission definitions' },
-  { name: PERMISSIONS.REPORTS_READ, module: 'platform', description: 'Read platform reports' },
-  { name: PERMISSIONS.DASHBOARD_READ, module: 'platform', description: 'Read dashboard stats' },
-  // ─── F1 Identity / Auth / Authorization ────────────────────────────────────
-  { name: PERMISSIONS.PLATFORM_ADMIN_ACCESS, module: 'auth', description: 'Authenticate at the admin login surface' },
-  { name: PERMISSIONS.PLATFORM_ADMIN_INVITE, module: 'auth', description: 'Send or revoke platform admin invitations' },
-  { name: PERMISSIONS.PLATFORM_USERS_READ, module: 'auth', description: 'Read platform admin user records' },
-  { name: PERMISSIONS.AUTH_SESSION_READ, module: 'auth', description: 'Read own session records' },
-  { name: PERMISSIONS.AUTH_SESSION_DELETE, module: 'auth', description: 'Delete own session (logout)' },
-  { name: PERMISSIONS.AUTH_APITOKEN_CREATE, module: 'auth', description: 'Create personal API tokens' },
-  { name: PERMISSIONS.AUTH_APITOKEN_READ, module: 'auth', description: 'List own API tokens' },
-  { name: PERMISSIONS.AUTH_APITOKEN_DELETE, module: 'auth', description: 'Revoke own API tokens' },
-  { name: PERMISSIONS.AUTH_LOGIN_HISTORY_READ, module: 'auth', description: 'Read own login history' },
-  // ─── F2 Users / Profiles / Platform Administration ──────────────────────
-  { name: PERMISSIONS.PLATFORM_USERS_MANAGE, module: 'platform', description: 'Manage platform users (ban, unban, soft delete)' },
-  { name: PERMISSIONS.PLATFORM_SETTINGS_MANAGE, module: 'platform', description: 'Manage platform system settings' },
-  { name: PERMISSIONS.USERS_PROFILE_READ, module: 'users', description: 'Read own user profile' },
-  { name: PERMISSIONS.USERS_PROFILE_UPDATE, module: 'users', description: 'Update own user profile' },
-  { name: PERMISSIONS.USERS_SKILLS_MANAGE, module: 'users', description: 'Manage own skill list' },
-  { name: PERMISSIONS.USERS_FOLLOW_MANAGE, module: 'users', description: 'Follow and unfollow users' },
-  // ─── F3 Organizations / Classes / Academic Enrollment ────────────────────
-  { name: PERMISSIONS.PLATFORM_ORGANIZATIONS_MANAGE, module: 'organizations', description: 'Create and manage all organizations platform-wide' },
-  { name: PERMISSIONS.PLATFORM_ORGANIZATIONS_READ, module: 'organizations', description: 'Read organization records platform-wide' },
-  { name: PERMISSIONS.ORG_READ, module: 'organizations', description: 'Read own organization' },
-  { name: PERMISSIONS.ORG_MANAGE, module: 'organizations', description: 'Manage own organization' },
-  { name: PERMISSIONS.ORG_CLASSES_MANAGE, module: 'organizations', description: 'Create and manage classes in own organization' },
-  { name: PERMISSIONS.ORG_PROFESSORS_INVITE, module: 'organizations', description: 'Invite professors to own organization' },
-  { name: PERMISSIONS.ORG_STUDENTS_INVITE, module: 'organizations', description: 'Invite students to own organization' },
-  { name: PERMISSIONS.CLASS_MANAGE, module: 'organizations', description: 'Manage a class (update, assign professor)' },
-  { name: PERMISSIONS.CLASS_STUDENTS_READ, module: 'organizations', description: 'Read class roster and invitations' },
-  { name: PERMISSIONS.CLASS_STUDENTS_INVITE, module: 'organizations', description: 'Invite, import and withdraw students' },
-  { name: PERMISSIONS.ENROLLMENT_READ, module: 'organizations', description: 'Read own enrollment and accept invitations' },
-  // ─── F4 Canonical Curriculum / Course Content ────────────────────────────
-  { name: PERMISSIONS.CURRICULUM_READ, module: 'curriculum', description: 'Browse published course, modules, lessons and quiz metadata' },
-  { name: PERMISSIONS.PLATFORM_CURRICULUM_READ, module: 'curriculum', description: 'Read all curriculum content including drafts' },
-  { name: PERMISSIONS.PLATFORM_CURRICULUM_MANAGE, module: 'curriculum', description: 'Create, edit, publish, archive and reorder curriculum content' },
-  // ─── F5 Learning Experience / Progress Tracking ─────────────────────────
-  { name: PERMISSIONS.PROGRESS_SELF_READ, module: 'progress', description: 'Read own lesson, module and course progress' },
-  { name: PERMISSIONS.PROGRESS_SELF_WRITE, module: 'progress', description: 'Start or complete own lessons and submit quiz attempts' },
-  { name: PERMISSIONS.PROGRESS_CLASS_READ, module: 'progress', description: 'Read progress of students in assigned classes' },
-  { name: PERMISSIONS.PROGRESS_ORG_READ, module: 'progress', description: 'Read progress of all students in own organization' },
-  { name: PERMISSIONS.PLATFORM_PROGRESS_READ, module: 'progress', description: 'Read any user progress platform-wide' },
-  // ─── F6 Labs, Execution Engine & AI Mentor ─────────────────────────────
-  { name: PERMISSIONS.LABS_INSTANCE_CREATE, module: 'labs', description: 'Provision, start and extend own lab instances' },
-  { name: PERMISSIONS.LABS_INSTANCE_READ, module: 'labs', description: 'Read own lab instances, run checks and submit answers' },
-  { name: PERMISSIONS.LABS_INSTANCE_DELETE, module: 'labs', description: 'Stop or terminate own lab instances' },
-  { name: PERMISSIONS.LABS_AI_MENTOR_USE, module: 'labs', description: 'Use the AI Mentor assistant in lessons and labs' },
-  { name: PERMISSIONS.LABS_CLASS_READ, module: 'labs', description: 'Read lab activity of students in assigned classes' },
-  { name: PERMISSIONS.LABS_ORG_READ, module: 'labs', description: 'Read lab activity of all students in own organization' },
-  { name: PERMISSIONS.PLATFORM_LABS_MANAGE, module: 'labs', description: 'Create, edit and publish labs and tracks' },
-  { name: PERMISSIONS.PLATFORM_LABS_ADMIN, module: 'labs', description: 'Monitor and force-terminate any lab instance' },
-  // ─── F7 Achievements / Gamification / Certification ─────────────────────
-  { name: PERMISSIONS.GAMIFICATION_PROFILE_READ, module: 'gamification', description: 'Read own gamification profile, badges, achievements and points history' },
-  { name: PERMISSIONS.GAMIFICATION_CERTIFICATE_DOWNLOAD, module: 'gamification', description: 'Download own certificates' },
-  { name: PERMISSIONS.GAMIFICATION_CLASS_READ, module: 'gamification', description: 'Read leaderboards of assigned classes' },
-  { name: PERMISSIONS.GAMIFICATION_ORG_READ, module: 'gamification', description: 'Read leaderboards of own organization' },
-  { name: PERMISSIONS.PLATFORM_GAMIFICATION_MANAGE, module: 'gamification', description: 'Manage badges, achievements, seasons, points adjustments and certificate invalidation' },
-  // ─── F8 Analytics / Notifications / Platform Operations ──────────────────
-  { name: PERMISSIONS.NOTIFICATIONS_INBOX_READ, module: 'notifications', description: 'Read and manage own notification inbox' },
-  { name: PERMISSIONS.NOTIFICATIONS_PREFERENCES_WRITE, module: 'notifications', description: 'Update own notification channel preferences' },
-  { name: PERMISSIONS.CONTENT_REVIEW_CREATE, module: 'community', description: 'Submit course and lab reviews' },
-  { name: PERMISSIONS.CONTENT_COMMENT_CREATE, module: 'community', description: 'Post comments and replies on courses, lessons and labs' },
-  { name: PERMISSIONS.CONTENT_LIKE_CREATE, module: 'community', description: 'React with likes on comments and reviews' },
-  { name: PERMISSIONS.CONTENT_REPORT_CREATE, module: 'community', description: 'Submit content moderation reports' },
-  { name: PERMISSIONS.EVENTS_REGISTER, module: 'operations', description: 'Register for and cancel platform events' },
-  { name: PERMISSIONS.PLATFORM_CONTENT_MODERATE, module: 'community', description: 'Approve reviews, pin or hide comments, resolve and dismiss reports' },
-  { name: PERMISSIONS.PLATFORM_ANALYTICS_READ, module: 'analytics', description: 'Read the platform analytics dashboard (aggregated metrics only)' },
-  // ─── F9 Subscription / Billing / Entitlements ────────────────────────────
-  { name: PERMISSIONS.BILLING_SUBSCRIPTION_CREATE, module: 'billing', description: 'Create and subscribe to plans' },
-  { name: PERMISSIONS.BILLING_SUBSCRIPTION_READ, module: 'billing', description: 'Read own subscription status' },
-  { name: PERMISSIONS.BILLING_SUBSCRIPTION_CANCEL, module: 'billing', description: 'Cancel own subscription' },
-  { name: PERMISSIONS.BILLING_PAYMENT_METHOD_MANAGE, module: 'billing', description: 'Manage saved payment methods' },
-  { name: PERMISSIONS.BILLING_ORDER_READ, module: 'billing', description: 'Read own orders and checkout sessions' },
-  { name: PERMISSIONS.BILLING_INVOICE_READ, module: 'billing', description: 'Read and download own invoices' },
-  { name: PERMISSIONS.BILLING_ORG_MANAGE, module: 'billing', description: 'Manage organization subscription and seats' },
-  { name: PERMISSIONS.PLATFORM_BILLING_MANAGE, module: 'billing', description: 'Manage platform billing, subscriptions and coupons' },
-];
-
-const rolePermissionMatrix: Record<string, string[]> = {
-  [ROLES.PLATFORM_ADMIN]: Object.values(PERMISSIONS),
-  [ROLES.ORG_ADMIN]: [
-    PERMISSIONS.DASHBOARD_READ,
-    PERMISSIONS.AUTH_SESSION_READ,
-    PERMISSIONS.AUTH_SESSION_DELETE,
-    PERMISSIONS.AUTH_APITOKEN_CREATE,
-    PERMISSIONS.AUTH_APITOKEN_READ,
-    PERMISSIONS.AUTH_APITOKEN_DELETE,
-    PERMISSIONS.AUTH_LOGIN_HISTORY_READ,
-    PERMISSIONS.USERS_PROFILE_READ,
-    PERMISSIONS.USERS_PROFILE_UPDATE,
-    PERMISSIONS.USERS_SKILLS_MANAGE,
-    PERMISSIONS.USERS_FOLLOW_MANAGE,
-    PERMISSIONS.PLATFORM_ORGANIZATIONS_READ,
-    PERMISSIONS.ORG_READ,
-    PERMISSIONS.ORG_MANAGE,
-    PERMISSIONS.ORG_CLASSES_MANAGE,
-    PERMISSIONS.ORG_PROFESSORS_INVITE,
-    PERMISSIONS.ORG_STUDENTS_INVITE,
-    PERMISSIONS.CLASS_MANAGE,
-    PERMISSIONS.CLASS_STUDENTS_READ,
-    PERMISSIONS.CLASS_STUDENTS_INVITE,
-    PERMISSIONS.ENROLLMENT_READ,
-    PERMISSIONS.CURRICULUM_READ,
-    PERMISSIONS.PROGRESS_SELF_READ,
-    PERMISSIONS.PROGRESS_SELF_WRITE,
-    PERMISSIONS.PROGRESS_CLASS_READ,
-    PERMISSIONS.PROGRESS_ORG_READ,
-    PERMISSIONS.LABS_INSTANCE_CREATE,
-    PERMISSIONS.LABS_INSTANCE_READ,
-    PERMISSIONS.LABS_INSTANCE_DELETE,
-    PERMISSIONS.LABS_AI_MENTOR_USE,
-    PERMISSIONS.LABS_CLASS_READ,
-    PERMISSIONS.LABS_ORG_READ,
-    PERMISSIONS.GAMIFICATION_PROFILE_READ,
-    PERMISSIONS.GAMIFICATION_CERTIFICATE_DOWNLOAD,
-    PERMISSIONS.GAMIFICATION_ORG_READ,
-    PERMISSIONS.NOTIFICATIONS_INBOX_READ,
-    PERMISSIONS.NOTIFICATIONS_PREFERENCES_WRITE,
-    PERMISSIONS.CONTENT_REVIEW_CREATE,
-    PERMISSIONS.CONTENT_COMMENT_CREATE,
-    PERMISSIONS.CONTENT_LIKE_CREATE,
-    PERMISSIONS.CONTENT_REPORT_CREATE,
-    PERMISSIONS.EVENTS_REGISTER,
-    PERMISSIONS.BILLING_SUBSCRIPTION_READ,
-    PERMISSIONS.BILLING_PAYMENT_METHOD_MANAGE,
-    PERMISSIONS.BILLING_ORDER_READ,
-    PERMISSIONS.BILLING_INVOICE_READ,
-    PERMISSIONS.BILLING_ORG_MANAGE,
-  ],
-  [ROLES.PROFESSOR]: [
-    PERMISSIONS.DASHBOARD_READ,
-    PERMISSIONS.AUTH_SESSION_READ,
-    PERMISSIONS.AUTH_SESSION_DELETE,
-    PERMISSIONS.AUTH_APITOKEN_CREATE,
-    PERMISSIONS.AUTH_APITOKEN_READ,
-    PERMISSIONS.AUTH_APITOKEN_DELETE,
-    PERMISSIONS.AUTH_LOGIN_HISTORY_READ,
-    PERMISSIONS.USERS_PROFILE_READ,
-    PERMISSIONS.USERS_PROFILE_UPDATE,
-    PERMISSIONS.USERS_SKILLS_MANAGE,
-    PERMISSIONS.USERS_FOLLOW_MANAGE,
-    PERMISSIONS.ORG_READ,
-    PERMISSIONS.CLASS_MANAGE,
-    PERMISSIONS.CLASS_STUDENTS_READ,
-    PERMISSIONS.CLASS_STUDENTS_INVITE,
-    PERMISSIONS.ENROLLMENT_READ,
-    PERMISSIONS.CURRICULUM_READ,
-    PERMISSIONS.PROGRESS_SELF_READ,
-    PERMISSIONS.PROGRESS_SELF_WRITE,
-    PERMISSIONS.PROGRESS_CLASS_READ,
-    PERMISSIONS.LABS_INSTANCE_CREATE,
-    PERMISSIONS.LABS_INSTANCE_READ,
-    PERMISSIONS.LABS_INSTANCE_DELETE,
-    PERMISSIONS.LABS_AI_MENTOR_USE,
-    PERMISSIONS.LABS_CLASS_READ,
-    PERMISSIONS.GAMIFICATION_PROFILE_READ,
-    PERMISSIONS.GAMIFICATION_CERTIFICATE_DOWNLOAD,
-    PERMISSIONS.GAMIFICATION_CLASS_READ,
-    PERMISSIONS.NOTIFICATIONS_INBOX_READ,
-    PERMISSIONS.NOTIFICATIONS_PREFERENCES_WRITE,
-    PERMISSIONS.CONTENT_REVIEW_CREATE,
-    PERMISSIONS.CONTENT_COMMENT_CREATE,
-    PERMISSIONS.CONTENT_LIKE_CREATE,
-    PERMISSIONS.CONTENT_REPORT_CREATE,
-    PERMISSIONS.EVENTS_REGISTER,
-  ],
-  [ROLES.ORG_STUDENT]: [
-    PERMISSIONS.DASHBOARD_READ,
-    PERMISSIONS.AUTH_SESSION_READ,
-    PERMISSIONS.AUTH_SESSION_DELETE,
-    PERMISSIONS.AUTH_APITOKEN_CREATE,
-    PERMISSIONS.AUTH_APITOKEN_READ,
-    PERMISSIONS.AUTH_APITOKEN_DELETE,
-    PERMISSIONS.AUTH_LOGIN_HISTORY_READ,
-    PERMISSIONS.USERS_PROFILE_READ,
-    PERMISSIONS.USERS_PROFILE_UPDATE,
-    PERMISSIONS.USERS_SKILLS_MANAGE,
-    PERMISSIONS.USERS_FOLLOW_MANAGE,
-    PERMISSIONS.ENROLLMENT_READ,
-    PERMISSIONS.CURRICULUM_READ,
-    PERMISSIONS.PROGRESS_SELF_READ,
-    PERMISSIONS.PROGRESS_SELF_WRITE,
-    PERMISSIONS.LABS_INSTANCE_CREATE,
-    PERMISSIONS.LABS_INSTANCE_READ,
-    PERMISSIONS.LABS_INSTANCE_DELETE,
-    PERMISSIONS.LABS_AI_MENTOR_USE,
-    PERMISSIONS.GAMIFICATION_PROFILE_READ,
-    PERMISSIONS.GAMIFICATION_CERTIFICATE_DOWNLOAD,
-    PERMISSIONS.NOTIFICATIONS_INBOX_READ,
-    PERMISSIONS.NOTIFICATIONS_PREFERENCES_WRITE,
-    PERMISSIONS.CONTENT_REVIEW_CREATE,
-    PERMISSIONS.CONTENT_COMMENT_CREATE,
-    PERMISSIONS.CONTENT_LIKE_CREATE,
-    PERMISSIONS.CONTENT_REPORT_CREATE,
-    PERMISSIONS.EVENTS_REGISTER,
-  ],
-  [ROLES.INDIVIDUAL_LEARNER]: [
-    PERMISSIONS.DASHBOARD_READ,
-    PERMISSIONS.AUTH_SESSION_READ,
-    PERMISSIONS.AUTH_SESSION_DELETE,
-    PERMISSIONS.AUTH_APITOKEN_CREATE,
-    PERMISSIONS.AUTH_APITOKEN_READ,
-    PERMISSIONS.AUTH_APITOKEN_DELETE,
-    PERMISSIONS.AUTH_LOGIN_HISTORY_READ,
-    PERMISSIONS.USERS_PROFILE_READ,
-    PERMISSIONS.USERS_PROFILE_UPDATE,
-    PERMISSIONS.USERS_SKILLS_MANAGE,
-    PERMISSIONS.USERS_FOLLOW_MANAGE,
-    PERMISSIONS.CURRICULUM_READ,
-    PERMISSIONS.PROGRESS_SELF_READ,
-    PERMISSIONS.PROGRESS_SELF_WRITE,
-    PERMISSIONS.LABS_INSTANCE_CREATE,
-    PERMISSIONS.LABS_INSTANCE_READ,
-    PERMISSIONS.LABS_INSTANCE_DELETE,
-    PERMISSIONS.LABS_AI_MENTOR_USE,
-    PERMISSIONS.GAMIFICATION_PROFILE_READ,
-    PERMISSIONS.GAMIFICATION_CERTIFICATE_DOWNLOAD,
-    PERMISSIONS.NOTIFICATIONS_INBOX_READ,
-    PERMISSIONS.NOTIFICATIONS_PREFERENCES_WRITE,
-    PERMISSIONS.CONTENT_REVIEW_CREATE,
-    PERMISSIONS.CONTENT_COMMENT_CREATE,
-    PERMISSIONS.CONTENT_LIKE_CREATE,
-    PERMISSIONS.CONTENT_REPORT_CREATE,
-    PERMISSIONS.EVENTS_REGISTER,
-    PERMISSIONS.BILLING_SUBSCRIPTION_CREATE,
-    PERMISSIONS.BILLING_SUBSCRIPTION_READ,
-    PERMISSIONS.BILLING_SUBSCRIPTION_CANCEL,
-    PERMISSIONS.BILLING_PAYMENT_METHOD_MANAGE,
-    PERMISSIONS.BILLING_ORDER_READ,
-    PERMISSIONS.BILLING_INVOICE_READ,
-  ],
-  [ROLES.GUEST]: [],
-};
 
 /**
  * Fixed ID allocation:
@@ -595,7 +350,7 @@ const tagSeeds = [
 ] as const;
 
 /** F4: difficulty taxonomy, categories, tags and the catalog curriculum (imported from Labs). */
-async function seedCurriculumCatalog(adminUserId: number): Promise<void> {
+async function seedCurriculumCatalog(): Promise<void> {
   for (const seed of difficultyLevelSeeds) {
     const existing = await db.query.difficultyLevels.findFirst({
       where: eq(difficultyLevels.name, seed.name),
@@ -623,7 +378,9 @@ async function seedCurriculumCatalog(adminUserId: number): Promise<void> {
     }
   }
 
-  await importCatalogCurriculum(adminUserId);
+  // The curriculum (track, 15 courses, modules, labs, quizzes) comes from Labs/seed through the
+  // idempotent curriculum seed, run as its own process because it owns its DB lifecycle.
+  execFileSync('npx', ['tsx', 'scripts/seed-curriculum.ts', '--skip-images'], { stdio: 'inherit' });
   const course = await db.query.academyCourses.findFirst({ where: eq(academyCourses.slug, 'C01') });
   if (!course) {
     throw new Error('Catalog import did not create course C01.');
@@ -1162,7 +919,7 @@ async function main(): Promise<void> {
 
   const passwordHash = await bcrypt.hash(seedPassword, env.BCRYPT_SALT_ROUNDS);
   await seedOrganizationsClassesAndUsers(roleIds, passwordHash, seedPassword);
-  await seedCurriculumCatalog(1);
+  await seedCurriculumCatalog();
 
   // eslint-disable-next-line no-console
   console.log('Seed completed successfully.');

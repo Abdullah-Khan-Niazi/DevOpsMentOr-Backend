@@ -10,6 +10,8 @@ import type {
   ExtendInstanceDto,
   LabDetailDto,
   LabDto,
+  LabResourcesDto,
+  LabServiceDto,
   ProvisionInstanceDto,
   StopInstanceDto,
   TerminateInstanceDto,
@@ -23,9 +25,11 @@ import type { VpnService } from './VpnService';
 import { vpnService } from './VpnService';
 import type { LabCheckService } from './LabCheckService';
 import { labCheckService, scalePoints } from './LabCheckService';
-import type { InstanceRow, LabsRepository, LabRow, SherlockRow } from '../repositories/labs.repository';
+import type { InstanceRow, LabImageRow, LabsRepository, LabRow, SherlockRow } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
-import { parseLabSpec } from '../validators/lab-spec.validator';
+import { contentResourceService } from '../../content';
+import { isLabReady, parseLabSpec } from '../validators/lab-spec.validator';
+import type { LabSpec } from '../dto/lab-spec.dto';
 
 export interface LabServiceDeps {
   repo: Pick<
@@ -34,6 +38,7 @@ export interface LabServiceDeps {
     | 'findLabBySlug'
     | 'listLabs'
     | 'findProLabByLabId'
+    | 'findImageById'
     | 'findSherlockByLabId'
     | 'findActiveInstanceForUser'
     | 'findAnyActiveInstanceForUser'
@@ -42,7 +47,6 @@ export interface LabServiceDeps {
     | 'insertActivity'
     | 'updateInstanceStatus'
     | 'updateInstanceExpiry'
-    | 'updateInstanceEndpoint'
     | 'hasLabCompletionEvent'
     | 'getPointsMultiplier'
   >;
@@ -54,7 +58,8 @@ export interface LabServiceDeps {
   entitlement: Pick<EntitlementService, 'assertLabAccess' | 'getLabTtlHours' | 'getExtensionLimit'>;
   vpn: Pick<VpnService, 'ensureAssignmentForProvision' | 'releaseAssignmentForUser'>;
   award: Pick<AwardService, 'withUserLock'>;
-  check: Pick<LabCheckService, 'runSetup'>;
+  check: Pick<LabCheckService, 'runSetup' | 'findPassingChecks'>;
+  resources: { resolveLabResources(labId: number): Promise<LabResourcesDto> };
   maxExtensions: number;
   extendMinutes: number;
 }
@@ -67,6 +72,7 @@ function defaultDeps(): LabServiceDeps {
     vpn: vpnService,
     award: awardService,
     check: labCheckService,
+    resources: contentResourceService,
     maxExtensions: env.LAB_MAX_EXTENSIONS,
     extendMinutes: env.LAB_EXTEND_MINUTES,
   };
@@ -77,8 +83,56 @@ function labNotFound(): NotFoundError {
 }
 
 export interface ProvisionOptions {
-  /** Admin test-check flow (contracts 6.2): provisions draft labs and labs without a v2 spec. */
+  /** Admin test-run flow: provisions draft labs and labs without a valid spec (an image is still required). */
   allowInactive?: boolean;
+}
+
+/** TTL bounds accepted by the engine (contract §5), in seconds. */
+const MIN_TTL_SECONDS = 300;
+const MAX_TTL_SECONDS = 43_200;
+/** Engine bounds for the container size. */
+const MIN_CPU = 1;
+const MAX_CPU = 8;
+const MIN_RAM_MB = 256;
+const MAX_RAM_MB = 16_384;
+/** `pwnbox_instances.disk_gb` is a legacy column: containers have no disk quota. */
+const LEGACY_DISK_GB = 0;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+/** What the engine runs: image defaults with the lab overrides applied. */
+function resolveSizing(image: LabImageRow, lab: { cpuCores: number | null; ramMb: number | null } | null): {
+  cpuCores: number;
+  ramMb: number;
+} {
+  return {
+    cpuCores: clamp(lab?.cpuCores ?? image.defaultCpu, MIN_CPU, MAX_CPU),
+    ramMb: clamp(lab?.ramMb ?? image.defaultRamMb, MIN_RAM_MB, MAX_RAM_MB),
+  };
+}
+
+/** A provisioned, running environment (shared by lab and image instances). */
+interface RunningEnvironment {
+  instanceId: number;
+  terminalUrl: string;
+  services: LabServiceDto[];
+  expiresAt: Date;
+  ovpnConfigUrl: string | null;
+}
+
+interface RunProvisionInput {
+  userId: number;
+  image: LabImageRow;
+  sizing: { cpuCores: number; ramMb: number };
+  region: VpnRegion | null;
+  /** `details` of the LAB_STARTED event (the lab/instance mapping lives there). */
+  startedDetails: Record<string, unknown>;
+  setupCommands: string[];
+  /** Step list to verify with `verifyBrokenFirst`; null skips the verification. */
+  verifySteps: LabSpec['steps'] | null;
+  logContext: Record<string, unknown>;
 }
 
 /**
@@ -117,14 +171,15 @@ export class LabService {
         ]);
 
     // D21: allowlist only. Checks, setup scripts, accepted answers and hints
-    // stay on the server; a spec that is not runnable v2 exposes no steps.
+    // stay on the server; a spec that is not runnable v3 exposes no steps.
     const parsed = proLab ? parseLabSpec(proLab.flagValues) : null;
     if (parsed?.kind === 'invalid') {
       logger.error({ labId, issues: parsed.issues }, 'Stored lab spec failed validation');
     }
-    const spec = parsed?.kind === 'v2' ? parsed.spec : null;
+    const spec = parsed?.kind === 'v3' ? parsed.spec : null;
     const steps = (spec?.steps ?? []).map((step, index) => ({
       stepId: step.id,
+      taskId: step.taskId,
       position: index + 1,
       title: step.title,
       kind: step.kind,
@@ -134,6 +189,7 @@ export class LabService {
       ? steps.reduce((sum, step) => sum + step.points, 0) + scalePoints(spec.completionBonus, multiplier)
       : 0;
 
+    const resources = await this.deps.resources.resolveLabResources(labId);
     return {
       ...this.toLabDto(lab),
       isStarted,
@@ -142,7 +198,14 @@ export class LabService {
       scenarioIntro: spec?.scenario.intro ?? '',
       stepCount: steps.length,
       pointsAvailable,
+      tasks: (spec?.tasks ?? []).map((task) => ({
+        id: task.id,
+        title: task.title,
+        instructions: task.instructions,
+        stepIds: task.steps.map((step) => step.id),
+      })),
       steps,
+      resources,
       sherlock: sherlock ? this.toSherlockDto(sherlock) : null,
     };
   }
@@ -161,15 +224,27 @@ export class LabService {
       throw labNotFound();
     }
 
-    const parsed = parseLabSpec((await this.deps.repo.findProLabByLabId(labId))?.flagValues ?? null);
-    if (!allowInactive && parsed.kind !== 'v2') {
-      if (parsed.kind === 'invalid') {
-        logger.error({ labId, issues: parsed.issues }, 'Stored lab spec failed validation');
-        throw new ConflictError('This lab is misconfigured.', [{ code: ERROR_CODES.LAB_MISCONFIGURED }]);
-      }
+    const flagValues = (await this.deps.repo.findProLabByLabId(labId))?.flagValues ?? null;
+    const parsed = parseLabSpec(flagValues);
+    if (parsed.kind === 'invalid' && !allowInactive) {
+      logger.error({ labId, issues: parsed.issues }, 'Stored lab spec failed validation');
+      throw new ConflictError('This lab is misconfigured.', [{ code: ERROR_CODES.LAB_MISCONFIGURED }]);
+    }
+    const ready = isLabReady({
+      flagValues,
+      imageId: lab.imageId,
+      imageIsActive: lab.imageIsActive,
+    });
+    // Admin test runs may use a draft (invalid or missing spec) but never a lab without an active image.
+    const runnable = allowInactive ? lab.imageId !== null && lab.imageIsActive === true : ready;
+    if (!runnable || lab.imageId === null) {
       throw new ConflictError('This lab is not ready yet.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
     }
-    const setupCommands = parsed.kind === 'v2' ? parsed.spec.scenario.setup : [];
+    const image = await this.deps.repo.findImageById(lab.imageId);
+    if (!image || !image.isActive) {
+      throw new ConflictError('This lab is not ready yet.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
+    }
+    const spec = parsed.kind === 'v3' ? parsed.spec : null;
 
     try {
       await this.deps.entitlement.assertLabAccess(userId, labId);
@@ -180,12 +255,85 @@ export class LabService {
       throw error;
     }
 
+    const env = await this.runProvision({
+      userId,
+      image,
+      sizing: resolveSizing(image, lab),
+      region,
+      startedDetails: { labId, labSlug: lab.slug, labType: lab.labType, region: region ?? null },
+      setupCommands: spec?.scenario.setup ?? [],
+      // The admin test-run reports a mis-broken lab through its checks; learners are protected here.
+      verifySteps: !allowInactive && spec?.mode === 'break_fix' && spec.scenario.verifyBrokenFirst ? spec.steps : null,
+      logContext: { labId },
+    });
+
+    return {
+      instanceId: env.instanceId,
+      labId,
+      labSlug: lab.slug,
+      status: 'running',
+      hostname: null,
+      assignedIp: null,
+      sshPort: 22,
+      terminalWsUrl: env.terminalUrl,
+      services: env.services,
+      expiresAt: env.expiresAt.toISOString(),
+      vpnAssignment: { ovpnConfigUrl: env.ovpnConfigUrl },
+    };
+  }
+
+  /**
+   * Quiz terminal questions (contract §6.3): one environment per quiz attempt, started from a
+   * `lab_images` row. The instance is mapped to the attempt through its LAB_STARTED event.
+   */
+  async provisionImageInstance(
+    userId: number,
+    imageId: number,
+    ctx: { quizAttemptId: number; quizId: number },
+    region: VpnRegion | null = null,
+  ): Promise<{ instanceId: number; terminalWsUrl: string; services: LabServiceDto[]; expiresAt: string }> {
+    const image = await this.deps.repo.findImageById(imageId);
+    if (!image || !image.isActive) {
+      throw new ConflictError('The terminal image is not available.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
+    }
+    const env = await this.runProvision({
+      userId,
+      image,
+      sizing: resolveSizing(image, null),
+      region,
+      startedDetails: { imageId, quizAttemptId: ctx.quizAttemptId, quizId: ctx.quizId, region: region ?? null },
+      setupCommands: [],
+      verifySteps: null,
+      logContext: { imageId, quizAttemptId: ctx.quizAttemptId },
+    });
+    return {
+      instanceId: env.instanceId,
+      terminalWsUrl: env.terminalUrl,
+      services: env.services,
+      expiresAt: env.expiresAt.toISOString(),
+    };
+  }
+
+  /** Runtime view of a live instance (terminal URL and services); null when the container is gone. */
+  async describeRuntime(instanceId: number): Promise<{ terminalWsUrl: string | null; services: LabServiceDto[]; status: string | null } | null> {
+    const endpoint = await this.deps.orchestration.getInstance(instanceId);
+    if (!endpoint || endpoint.status === 'missing' || endpoint.status === 'terminated') {
+      return null;
+    }
+    return { terminalWsUrl: endpoint.terminalUrl, services: endpoint.services, status: endpoint.status };
+  }
+
+  /** Entitlement gate, VPN, row + LAB_STARTED event under the user lock, then the container, setup and verification. */
+  private async runProvision(input: RunProvisionInput): Promise<RunningEnvironment> {
+    const { userId, image, sizing, region } = input;
+
     if (typeof this.deps.orchestration.assertReachable === 'function') {
       await this.deps.orchestration.assertReachable();
     }
 
     const ttlHours = await this.deps.entitlement.getLabTtlHours(userId);
-    const expiresAt = new Date(Date.now() + ttlHours * 3_600_000);
+    const ttlSeconds = clamp(ttlHours * 3600, MIN_TTL_SECONDS, MAX_TTL_SECONDS);
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
     // Idempotent per user and runs before the lock: it must not hold the users row lock (contracts 0.3).
     let assignment: { assignmentId: number; vpnId: number; ovpnConfigUrl: string | null };
@@ -200,11 +348,6 @@ export class LabService {
       }
       throw error;
     }
-
-    const isPro = lab.labType === 'pro_lab';
-    const ramGb = isPro ? 4 : 2;
-    const cpuCores = isPro ? 4 : 2;
-    const diskGb = isPro ? 30 : 20;
 
     // Check-then-insert under the user lock (contracts 0.3, 4.1): any live instance blocks a new one.
     const instanceId = await this.deps.award.withUserLock(userId, async (tx) => {
@@ -223,62 +366,51 @@ export class LabService {
           hostname: null,
           assignedIp: null,
           sshPort: 22,
-          ramGb,
-          cpuCores,
-          diskGb,
+          ramGb: Math.max(1, Math.ceil(sizing.ramMb / 1024)),
+          cpuCores: sizing.cpuCores,
+          diskGb: LEGACY_DISK_GB,
           status: 'pending',
           expiresAt,
         },
         tx,
       );
-      // Written in the same transaction so a crash never leaves a pending instance without its lab mapping.
+      // Written in the same transaction so a crash never leaves a pending instance without its mapping.
       await this.deps.repo.insertActivity(
-        {
-          userId,
-          activityType: 'LAB_STARTED',
-          details: {
-            labId,
-            labSlug: lab.slug,
-            labType: lab.labType,
-            instanceId: id,
-            region: region ?? null,
-          },
-        },
+        { userId, activityType: 'LAB_STARTED', details: { ...input.startedDetails, instanceId: id } },
         tx,
       );
       return id;
     });
 
     // Network work happens after the commit and never under the lock (contracts 0.3).
-    let hostname: string | null = null;
-    let assignedIp: string | null = null;
-    let sshPort = 22;
-    let terminalWsUrl = '';
+    let terminalUrl = '';
+    let services: LabServiceDto[] = [];
     try {
       const endpoint = await this.deps.orchestration.createInstance({
-        labId,
-        // Labs resolves the container image by catalog slug (contracts 6.3, 7.1).
-        labSlug: lab.slug,
         instanceId,
-        ramGb,
-        cpuCores,
-        diskGb,
+        image: image.reference,
+        cpuCores: sizing.cpuCores,
+        ramMb: sizing.ramMb,
+        shellUser: image.shellUser,
+        exposedPorts: image.exposedPorts,
+        requiresSysbox: image.requiresSysbox,
+        ttlSeconds,
       });
-      hostname = endpoint.hostname;
-      assignedIp = endpoint.assignedIp;
-      sshPort = endpoint.sshPort;
-      terminalWsUrl = endpoint.terminalWsUrl;
-      if (setupCommands.length > 0) {
-        await this.deps.check.runSetup(instanceId, setupCommands);
+      terminalUrl = endpoint.terminalUrl;
+      services = endpoint.services;
+      if (input.setupCommands.length > 0) {
+        await this.deps.check.runSetup(instanceId, input.setupCommands);
       }
-      await this.deps.repo.updateInstanceEndpoint(instanceId, {
-        hostname,
-        assignedIp,
-        sshPort,
-      });
+      if (input.verifySteps !== null) {
+        const passing = await this.deps.check.findPassingChecks(instanceId, input.verifySteps);
+        if (passing.length > 0) {
+          logger.error({ ...input.logContext, instanceId, stepIds: passing }, 'Break/fix lab is not broken after setup');
+          throw new ConflictError('This lab is misconfigured.', [{ code: ERROR_CODES.LAB_MISCONFIGURED }]);
+        }
+      }
       await this.deps.repo.updateInstanceStatus(instanceId, 'running');
     } catch (error) {
-      await this.abandonProvision(userId, labId, instanceId, error);
+      await this.abandonProvision(userId, input.logContext, instanceId, error);
       if (error instanceof AppError) {
         throw error;
       }
@@ -288,23 +420,17 @@ export class LabService {
       );
     }
 
-    return {
-      instanceId,
-      labId,
-      labSlug: lab.slug,
-      status: 'running',
-      hostname,
-      assignedIp,
-      sshPort,
-      terminalWsUrl,
-      expiresAt: expiresAt.toISOString(),
-      vpnAssignment: { ovpnConfigUrl: assignment.ovpnConfigUrl },
-    };
+    return { instanceId, terminalUrl, services, expiresAt, ovpnConfigUrl: assignment.ovpnConfigUrl };
   }
 
   /** Rolls back a failed provision: container removed (best effort), status `error`, VPN released. */
-  private async abandonProvision(userId: number, labId: number, instanceId: number, error: unknown): Promise<void> {
-    logger.error({ err: error, userId, labId, instanceId }, 'Lab provisioning failed');
+  private async abandonProvision(
+    userId: number,
+    context: Record<string, unknown>,
+    instanceId: number,
+    error: unknown,
+  ): Promise<void> {
+    logger.error({ err: error, userId, ...context, instanceId }, 'Lab provisioning failed');
     try {
       await this.deps.orchestration.terminateInstance(instanceId);
     } catch (cleanupError) {
@@ -367,7 +493,8 @@ export class LabService {
       diskGb: row.diskGb,
       startedAt: row.startedAt.toISOString(),
       expiresAt: row.expiresAt?.toISOString() ?? null,
-      terminalWsUrl: endpoint.terminalWsUrl ?? null,
+      terminalWsUrl: endpoint.terminalUrl,
+      services: endpoint.services,
     };
   }
 

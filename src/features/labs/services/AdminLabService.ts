@@ -16,16 +16,16 @@ import { BadRequestError, ConflictError, ERROR_CODES, NotFoundError, ValidationE
 import { logger } from '../../../shared/logger';
 import { auditLogService } from '../../admin/services/audit-log.service';
 import { AUDIT_ACTIONS } from '../../../shared/constants';
-import { ITEM_SLUG_RE } from '../../../shared/utils/curriculum-slug';
 import type {
-  AdminCheckResultDto,
   AdminLabDetailDto,
   AdminLabDto,
+  AdminLabExportDto,
+  AdminLabSaveDto,
   AdminLabUsageDto,
+  AdminTestRunDto,
   AdminTrackContentDto,
   AdminTrackDetailDto,
   AdminTrackDto,
-  CatalogLabDto,
   CreateLabInput,
   CreateTrackInput,
   LabInstanceStatus,
@@ -33,16 +33,24 @@ import type {
   UpdateLabInput,
   UpdateTrackInput,
 } from '../dto/labs.dto';
-import type { LabSpecIssue, LabSpecV2, LabStepCheck } from '../dto/lab-spec.dto';
+import type { LabSpec, LabSpecIssue, LabSpecV3 } from '../dto/lab-spec.dto';
 import type { ContainerOrchestrationAdapter } from '../adapters/container-orchestration.adapter';
 import { containerOrchestrationAdapter } from '../adapters/container-orchestration.adapter';
-import type { CatalogImportService } from './CatalogImportService';
-import { catalogImportService } from './CatalogImportService';
+import type { LabService } from './LabService';
+import { labService } from './LabService';
 import type { LabCheckService } from './LabCheckService';
 import { labCheckService } from './LabCheckService';
 import type { LabRow, LabsRepository } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
-import { labSpecV2Schema, lintLabSpec, parseLabSpec, toLabSpecIssues } from '../validators/lab-spec.validator';
+import {
+  isLabReady,
+  labSpecV3Schema,
+  lintLabSpec,
+  parseLabSpec,
+  toLabSpecIssues,
+  toStoredSpec,
+} from '../validators/lab-spec.validator';
+import { deleteResourcesForOwner } from '../../content';
 
 export interface AdminActor {
   userId: number;
@@ -60,35 +68,38 @@ export interface AdminLabServiceDeps {
     | 'listAllInstances'
     | 'findInstanceById'
     | 'findInstanceForUser'
+    | 'findAnyActiveInstanceForUser'
+    | 'findImageById'
+    | 'findWalkthroughMd'
     | 'updateInstanceStatus'
   >;
-  orchestration: Pick<ContainerOrchestrationAdapter, 'terminateInstance' | 'listCatalog' | 'getCatalogLab'>;
-  catalog: Pick<CatalogImportService, 'importLab'>;
-  checks: Pick<LabCheckService, 'evaluate'>;
+  orchestration: Pick<ContainerOrchestrationAdapter, 'terminateInstance'>;
+  checks: Pick<LabCheckService, 'evaluate' | 'runSetup'>;
+  labs: Pick<LabService, 'provisionInstance' | 'terminateInstance' | 'describeRuntime'>;
 }
 
 function defaultDeps(): AdminLabServiceDeps {
   return {
     repo: labsRepository,
     orchestration: containerOrchestrationAdapter,
-    catalog: catalogImportService,
     checks: labCheckService,
+    labs: labService,
   };
 }
 
-/** Validated v2 spec as stored in `pro_labs.flag_values` (zod output, JSON-column compatible). */
-type StoredLabSpec = z.output<typeof labSpecV2Schema>;
+/** Validated v3 spec as stored in `pro_labs.flag_values` (zod output, JSON-column compatible). */
+type StoredLabSpec = z.output<typeof labSpecV3Schema>;
 
-/** Transaction handle (same alias as the labs repository and CatalogImportService). */
+/** Transaction handle (same alias as the labs repository). */
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /** The shared pool handle or a transaction handle. */
 type DbOrTx = typeof db | Tx;
 
-/** Network range written to every `pro_labs` row (same as the catalog import). */
+/** Network range written to every `pro_labs` row (legacy column). */
 const LAB_NETWORK_IP_RANGE = '172.17.0.0/16';
 
-/** Admin test-check output is truncated; the full output is never returned or stored. */
+/** Admin test-run output is truncated; the full output is never returned or stored. */
 const CHECK_OUTPUT_MAX_CHARACTERS = 4096;
 
 export interface LabSpecValidationResult {
@@ -97,16 +108,16 @@ export interface LabSpecValidationResult {
   warnings: string[];
 }
 
-export interface AdminTestCheckInput {
-  instanceId: number;
-  stepId?: string;
-  check?: LabStepCheck;
+export interface AdminTestRunInput {
+  stepId: string;
+  reset?: boolean;
 }
 
 /** Stored spec read: `parseLabSpec` outcome flattened for the admin DTOs. */
 interface StoredSpecState {
   status: LabSpecStatus;
-  spec: LabSpecV2 | null;
+  spec: LabSpec | null;
+  raw: unknown;
   issues: LabSpecIssue[];
 }
 
@@ -147,20 +158,40 @@ function truncateOutput(value: string): string {
 function readStoredSpec(raw: unknown): StoredSpecState {
   const parsed = parseLabSpec(raw);
   switch (parsed.kind) {
-    case 'v2':
-      return { status: 'v2', spec: parsed.spec, issues: [] };
-    case 'legacy':
-      return { status: 'legacy', spec: null, issues: [] };
+    case 'v3':
+      return { status: 'v3', spec: parsed.spec, raw, issues: [] };
     case 'missing':
-      return { status: 'missing', spec: null, issues: [] };
+      return { status: 'missing', spec: null, raw, issues: [] };
     case 'invalid':
-      return { status: 'invalid', spec: null, issues: parsed.issues };
+      return { status: 'invalid', spec: null, raw, issues: parsed.issues };
   }
+}
+
+/** Lowercase kebab slug of a lab name (3..90 characters). */
+function slugifyName(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 90)
+    .replace(/-+$/g, '');
+  return base.length >= 3 ? base : `lab-${base || 'new'}`;
+}
+
+function countSteps(spec: LabSpecV3): number {
+  return spec.tasks.reduce((sum, task) => sum + task.steps.length, 0);
+}
+
+function liveInstancesConflict(liveInstances: number): ConflictError {
+  return new ConflictError(
+    `${liveInstances} learner environment${liveInstances === 1 ? ' is' : 's are'} running this lab. Confirm to save anyway.`,
+    [{ code: ERROR_CODES.LAB_IN_USE, liveInstances }],
+  );
 }
 
 /** Zod-validates an admin spec; a failure is 422 `LAB_SPEC_INVALID` with the issues after the code. */
 function parseStoredSpec(raw: unknown): StoredLabSpec {
-  const parsed = labSpecV2Schema.safeParse(raw);
+  const parsed = labSpecV3Schema.safeParse(raw);
   if (!parsed.success) {
     throw new ValidationError('The lab spec is invalid.', [
       { code: ERROR_CODES.LAB_SPEC_INVALID },
@@ -201,65 +232,22 @@ export class AdminLabService {
 
   async getLab(labId: number): Promise<AdminLabDetailDto> {
     const row = await this.requireLab(labId);
-    const [stored, usage] = await Promise.all([
+    const [stored, usage, walkthroughMd] = await Promise.all([
       this.loadStoredSpec(labId),
       this.deps.repo.countLabUsage(labId),
+      this.deps.repo.findWalkthroughMd(labId),
     ]);
     return {
       ...this.toAdminLabDto(row, stored, usage),
-      spec: stored.spec,
+      spec: stored.spec ? toStoredSpec(stored.spec) : null,
       specIssues: stored.issues,
+      walkthroughMd,
     };
-  }
-
-  /** Labs catalog entries joined to the imported labs (`importedLabId` by slug). */
-  async catalog(unusedOnly: boolean): Promise<CatalogLabDto[]> {
-    const [entries, labRows] = await Promise.all([
-      this.deps.orchestration.listCatalog(),
-      this.deps.repo.listLabs(true),
-    ]);
-    const importedBySlug = new Map(labRows.map((row) => [row.slug, row.labId]));
-    const dtos: CatalogLabDto[] = entries.map((entry) => {
-      const importedLabId = importedBySlug.get(entry.slug) ?? null;
-      return {
-        slug: entry.slug,
-        courseSlug: entry.courseSlug,
-        moduleSlug: entry.moduleSlug,
-        moduleTitle: entry.moduleTitle,
-        manifestLabId: entry.labId,
-        title: entry.title,
-        description: entry.description,
-        difficulty: entry.difficulty,
-        category: entry.category,
-        estimatedHours: entry.estimatedHours,
-        dockerImage: entry.dockerImage,
-        stepCount: entry.stepCount,
-        steps: entry.steps.map((step) => ({ id: step.id, title: step.title, kind: step.kind })),
-        importedLabId,
-        isUsed: importedLabId !== null,
-      };
-    });
-    return unusedOnly ? dtos.filter((dto) => !dto.isUsed) : dtos;
-  }
-
-  /** Imports one catalog lab as a draft (never activated here; activation is the publish gate). */
-  async importFromCatalog(
-    actor: AdminActor,
-    slug: string,
-  ): Promise<{ lab: AdminLabDetailDto; created: boolean }> {
-    const result = await this.deps.catalog.importLab(slug, { activateNewLabs: false });
-    crashAudit(actor, AUDIT_ACTIONS.IMPORT_LAB, 'lab', result.labId, {
-      slug: result.slug,
-      created: result.created,
-      stepCount: result.stepCount,
-    });
-    const lab = await this.getLab(result.labId);
-    return { lab, created: result.created };
   }
 
   /** Live editor validation. Never throws: invalid input is reported as issues. */
   validateSpec(raw: unknown): LabSpecValidationResult {
-    const parsed = labSpecV2Schema.safeParse(raw);
+    const parsed = labSpecV3Schema.safeParse(raw);
     if (!parsed.success) {
       return { valid: false, issues: toLabSpecIssues(parsed.error), warnings: [] };
     }
@@ -267,19 +255,22 @@ export class AdminLabService {
   }
 
   /**
-   * Saves the step spec (upserts `pro_labs`). Warns when a saved step id
-   * disappears while learners have passed it: renaming resets that step for everyone.
+   * Saves the spec (upserts `pro_labs`). Warns when a saved step id disappears
+   * while learners have passed it. With live instances the save needs `confirm`
+   * (409 `LAB_IN_USE` carrying `liveInstances`).
    */
   async saveSpec(
     actor: AdminActor,
     labId: number,
     rawSpec: unknown,
-  ): Promise<{ lab: AdminLabDetailDto; warnings: string[] }> {
+    confirm = false,
+  ): Promise<AdminLabSaveDto> {
     const lab = await this.requireLab(labId);
     if (lab.labType === 'sherlock') {
       throw new ValidationError('Sherlock labs do not have a step spec.');
     }
     const spec = parseStoredSpec(rawSpec);
+    const liveInstances = await this.assertConfirmedIfLive(labId, confirm);
     const previous = await this.loadStoredSpec(labId);
     const removedWarnings = await this.removedStepWarnings(labId, previous.spec, spec);
     const warnings = [...removedWarnings, ...lintLabSpec(spec)];
@@ -291,16 +282,16 @@ export class AdminLabService {
       spec,
     });
     crashAudit(actor, AUDIT_ACTIONS.SAVE_LAB_SPEC, 'lab', labId, {
-      stepCount: spec.steps.length,
+      taskCount: spec.tasks.length,
+      stepCount: countSteps(spec),
       warningCount: warnings.length,
     });
-    return { lab: await this.getLab(labId), warnings };
+    return { lab: await this.getLab(labId), warnings, liveInstances };
   }
 
   /**
-   * Publish gate. Activating needs a valid v2 spec (409 `LAB_NOT_READY`) and a
-   * slug the Labs catalog can provision (409 `CATALOG_LAB_NOT_FOUND`; an
-   * unreachable catalog propagates as 503 `CATALOG_UNAVAILABLE`).
+   * Publish gate. Activating needs `isLabReady`: a valid v3 spec, an image set and
+   * that image active (409 `LAB_NOT_READY`).
    */
   async setActive(
     actor: AdminActor,
@@ -310,17 +301,18 @@ export class AdminLabService {
     const lab = await this.requireLab(labId);
     if (isActive) {
       const stored = await this.loadStoredSpec(labId);
-      if (stored.status !== 'v2') {
-        throw new ConflictError('The lab spec is not ready.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
+      if (!isLabReady({ flagValues: stored.raw, imageId: lab.imageId, imageIsActive: lab.imageIsActive })) {
+        throw new ConflictError('The lab is not ready: it needs a valid spec and an active image.', [
+          { code: ERROR_CODES.LAB_NOT_READY },
+        ]);
       }
-      await this.assertCatalogLab(lab.slug);
     }
     await this.deps.repo.setLabActive(labId, isActive);
     crashAudit(actor, AUDIT_ACTIONS.PUBLISH_LAB, 'lab', labId, { isActive });
     return { labId, isActive };
   }
 
-  /** Alias kept for `AdminLabController` until the admin labs router replaces it. */
+  /** Alias kept for `AdminLabController`. */
   async publishLab(
     actor: AdminActor,
     labId: number,
@@ -334,13 +326,15 @@ export class AdminLabService {
     if (input.labType === 'sherlock' && input.spec !== undefined) {
       throw new ValidationError('Sherlock labs do not have a step spec.');
     }
-    const spec = input.spec === undefined ? null : parseStoredSpec(input.spec);
-    await this.assertLabIdentityAvailable(input.slug, input.labName);
+    const spec = input.spec === undefined || input.spec === null ? null : parseStoredSpec(input.spec);
+    await this.assertImageExists(input.imageId);
+    const slug = input.slug ?? (await this.uniqueSlug(slugifyName(input.labName)));
+    await this.assertLabIdentityAvailable(slug, input.labName);
 
     const labId = await this.runLabWrite(async (tx) => {
       const inserted = await tx.insert(labs).values({
         labName: input.labName,
-        slug: input.slug,
+        slug,
         description: input.description ?? null,
         difficultyId: input.difficultyId,
         categoryId: input.categoryId ?? null,
@@ -349,6 +343,10 @@ export class AdminLabService {
         isPremium: input.isPremium ?? false,
         estimatedHours: input.estimatedHours ?? 0,
         networkDiagramUrl: input.networkDiagramUrl ?? null,
+        imageId: input.labType === 'sherlock' ? null : input.imageId ?? null,
+        cpuCores: input.cpuCores ?? null,
+        ramMb: input.ramMb ?? null,
+        walkthroughMd: input.walkthroughMd ?? null,
       });
       const newLabId = inserted[0]?.insertId;
       if (!newLabId) {
@@ -370,8 +368,8 @@ export class AdminLabService {
       } else {
         await this.upsertProLabRow(tx, {
           labId: newLabId,
-          networkIpRange: input.proLabConfig?.networkIpRange ?? LAB_NETWORK_IP_RANGE,
-          totalMachines: input.proLabConfig?.totalMachines ?? 1,
+          networkIpRange: LAB_NETWORK_IP_RANGE,
+          totalMachines: 1,
           spec,
         });
       }
@@ -380,20 +378,28 @@ export class AdminLabService {
 
     crashAudit(actor, AUDIT_ACTIONS.CREATE_LAB, 'lab', labId, {
       labName: input.labName,
-      slug: input.slug,
+      slug,
       labType: input.labType,
     });
     return this.getLab(labId);
   }
 
-  /** Lab row and its config row in one transaction. `requiredRootCount` is owned by the spec. */
-  async updateLab(actor: AdminActor, labId: number, input: UpdateLabInput): Promise<AdminLabDetailDto> {
+  /**
+   * Partial update of the lab row and, when sent, its spec (one transaction). Changing the spec,
+   * image or sizing while learners run the lab needs `confirm` (409 `LAB_IN_USE`).
+   */
+  async updateLab(
+    actor: AdminActor,
+    labId: number,
+    input: UpdateLabInput,
+    confirm = false,
+  ): Promise<AdminLabSaveDto> {
     const before = await this.requireLab(labId);
-    if (input.proLabConfig && before.labType === 'sherlock') {
-      throw new ValidationError('proLabConfig does not apply to sherlock labs.');
-    }
     if (input.sherlockConfig && before.labType !== 'sherlock') {
       throw new ValidationError('sherlockConfig applies only to sherlock labs.');
+    }
+    if (before.labType === 'sherlock' && input.spec !== undefined) {
+      throw new ValidationError('Sherlock labs do not have a step spec.');
     }
     if (input.slug !== undefined || input.labName !== undefined) {
       await this.assertLabIdentityAvailable(
@@ -402,6 +408,19 @@ export class AdminLabService {
         labId,
       );
     }
+    if (input.imageId !== undefined && input.imageId !== before.imageId) {
+      await this.assertImageExists(input.imageId);
+    }
+    const spec = input.spec === undefined ? undefined : parseStoredSpec(input.spec);
+
+    const affectsRuntime =
+      spec !== undefined ||
+      (input.imageId !== undefined && input.imageId !== before.imageId) ||
+      (input.cpuCores !== undefined && input.cpuCores !== before.cpuCores) ||
+      (input.ramMb !== undefined && input.ramMb !== before.ramMb);
+    const liveInstances = affectsRuntime
+      ? await this.assertConfirmedIfLive(labId, confirm)
+      : (await this.deps.repo.countLabUsage(labId)).activeInstances;
 
     const patch = {
       labName: input.labName,
@@ -412,30 +431,32 @@ export class AdminLabService {
       isPremium: input.isPremium,
       estimatedHours: input.estimatedHours,
       networkDiagramUrl: input.networkDiagramUrl,
+      imageId: input.imageId,
+      cpuCores: input.cpuCores,
+      ramMb: input.ramMb,
+      walkthroughMd: input.walkthroughMd,
     };
     const definedPatch = Object.fromEntries(
       Object.entries(patch).filter(([, value]) => value !== undefined),
     );
 
+    let warnings: string[] = [];
+    if (spec !== undefined) {
+      const previous = await this.loadStoredSpec(labId);
+      warnings = [...(await this.removedStepWarnings(labId, previous.spec, spec)), ...lintLabSpec(spec)];
+    }
+
     await this.runLabWrite(async (tx) => {
       if (Object.keys(definedPatch).length > 0) {
         await tx.update(labs).set(definedPatch).where(eq(labs.labId, labId));
       }
-      if (input.proLabConfig) {
-        await tx
-          .insert(proLabs)
-          .values({
-            labId,
-            networkIpRange: input.proLabConfig.networkIpRange,
-            totalMachines: input.proLabConfig.totalMachines,
-            requiredRootCount: 0,
-          })
-          .onDuplicateKeyUpdate({
-            set: {
-              networkIpRange: input.proLabConfig.networkIpRange,
-              totalMachines: input.proLabConfig.totalMachines,
-            },
-          });
+      if (spec !== undefined) {
+        await this.upsertProLabRow(tx, {
+          labId,
+          networkIpRange: LAB_NETWORK_IP_RANGE,
+          totalMachines: 1,
+          spec,
+        });
       }
       if (input.sherlockConfig) {
         await tx
@@ -453,8 +474,81 @@ export class AdminLabService {
       return labId;
     });
 
-    crashAudit(actor, AUDIT_ACTIONS.UPDATE_LAB, 'lab', labId, definedPatch);
-    return this.getLab(labId);
+    crashAudit(actor, AUDIT_ACTIONS.UPDATE_LAB, 'lab', labId, {
+      ...definedPatch,
+      walkthroughMd: input.walkthroughMd === undefined ? undefined : '[updated]',
+      specUpdated: spec !== undefined,
+    });
+    return { lab: await this.getLab(labId), warnings, liveInstances };
+  }
+
+  /** Copies a lab (inactive, "(copy)" name, unique slug) with its image, sizing, walkthrough and spec. */
+  async duplicateLab(actor: AdminActor, labId: number): Promise<AdminLabDetailDto> {
+    const source = await this.requireLab(labId);
+    if (source.labType === 'sherlock') {
+      throw new ValidationError('Sherlock labs cannot be duplicated.');
+    }
+    const [stored, walkthroughMd] = await Promise.all([
+      this.loadStoredSpec(labId),
+      this.deps.repo.findWalkthroughMd(labId),
+    ]);
+    const labName = await this.uniqueCopyName(source.labName);
+    const slug = await this.uniqueSlug(slugifyName(`${source.slug}-copy`));
+
+    const newLabId = await this.runLabWrite(async (tx) => {
+      const inserted = await tx.insert(labs).values({
+        labName,
+        slug,
+        description: source.description,
+        difficultyId: source.difficultyId,
+        categoryId: source.categoryId,
+        labType: source.labType,
+        isActive: false,
+        isPremium: source.isPremium,
+        estimatedHours: source.estimatedHours,
+        networkDiagramUrl: source.networkDiagramUrl,
+        imageId: source.imageId,
+        cpuCores: source.cpuCores,
+        ramMb: source.ramMb,
+        walkthroughMd,
+      });
+      const id = inserted[0]?.insertId;
+      if (!id) {
+        throw new Error('Failed to duplicate lab.');
+      }
+      await this.upsertProLabRow(tx, {
+        labId: id,
+        networkIpRange: LAB_NETWORK_IP_RANGE,
+        totalMachines: 1,
+        spec: stored.spec ? toStoredSpec(stored.spec) : null,
+      });
+      return id;
+    });
+    crashAudit(actor, AUDIT_ACTIONS.CREATE_LAB, 'lab', newLabId, { duplicatedFrom: labId, slug });
+    return this.getLab(newLabId);
+  }
+
+  /** The lab as a seed `lab.json` (contract §7) plus its walkthrough markdown. */
+  async exportLab(labId: number): Promise<AdminLabExportDto> {
+    const row = await this.requireLab(labId);
+    const [stored, walkthroughMd] = await Promise.all([
+      this.loadStoredSpec(labId),
+      this.deps.repo.findWalkthroughMd(labId),
+    ]);
+    return {
+      lab: {
+        slug: row.slug,
+        title: row.labName,
+        description: row.description ?? '',
+        difficulty: row.difficultyName ?? 'Medium',
+        estimatedHours: row.estimatedHours,
+        image: row.imageName,
+        ...(row.cpuCores !== null ? { cpuCores: row.cpuCores } : {}),
+        ...(row.ramMb !== null ? { ramMb: row.ramMb } : {}),
+        spec: stored.spec ? toStoredSpec(stored.spec) : null,
+      },
+      walkthroughMd,
+    };
   }
 
   /** Refused while any module item uses the lab or learners have LAB_* events on it. */
@@ -469,7 +563,10 @@ export class AdminLabService {
         { code: ERROR_CODES.LAB_HAS_LEARNER_DATA },
       ]);
     }
-    await db.delete(labs).where(eq(labs.labId, labId));
+    await db.transaction(async (tx) => {
+      await deleteResourcesForOwner('lab', labId, tx);
+      await tx.delete(labs).where(eq(labs.labId, labId));
+    });
     crashAudit(actor, AUDIT_ACTIONS.DELETE_LAB, 'lab', labId, {
       slug: lab.slug,
       labName: lab.labName,
@@ -478,55 +575,85 @@ export class AdminLabService {
   }
 
   /**
-   * Runs one check against a running instance and returns the outcome. Never
-   * writes `LAB_STEP_*` or ledger rows. `hasLabsAdmin` is the caller's
-   * `PLATFORM_LABS_ADMIN` permission: without it the instance must be the caller's own.
+   * Runs one step on the admin's own environment (contract §6.3). `reset` (or no live environment)
+   * provisions a fresh one, which runs `scenario.setup` (and `verifyBrokenFirst` is NOT enforced here
+   * so a mis-broken lab can still be debugged). Then the `setup` of every step BEFORE the target runs
+   * in order, then the target's setup and its check. Nothing is recorded as learner progress.
    */
-  async testCheck(
-    actor: AdminActor,
-    labId: number,
-    input: AdminTestCheckInput,
-    hasLabsAdmin: boolean,
-  ): Promise<{ result: AdminCheckResultDto }> {
+  async testRun(actor: AdminActor, labId: number, input: AdminTestRunInput): Promise<AdminTestRunDto> {
     await this.requireLab(labId);
-    const instance = hasLabsAdmin
-      ? await this.deps.repo.findInstanceById(input.instanceId)
-      : await this.deps.repo.findInstanceForUser(actor.userId, input.instanceId);
-    if (!instance) {
-      throw new NotFoundError('Lab instance not found.', [{ code: ERROR_CODES.INSTANCE_NOT_FOUND }]);
+    const stored = await this.loadStoredSpec(labId);
+    if (!stored.spec) {
+      throw new ConflictError('The lab spec is not ready.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
     }
-    if (instance.labId !== labId) {
-      throw new ConflictError('The instance belongs to another lab.', [
-        { code: ERROR_CODES.INSTANCE_LAB_MISMATCH },
-      ]);
+    const steps = stored.spec.steps;
+    const targetIndex = steps.findIndex((candidate) => candidate.id === input.stepId);
+    if (targetIndex === -1) {
+      throw new NotFoundError('Step not found.', [{ code: ERROR_CODES.STEP_NOT_FOUND }]);
     }
-    if (instance.status !== 'running') {
-      throw new ConflictError('The lab environment is not running.', [
-        { code: ERROR_CODES.INSTANCE_NOT_RUNNING },
-      ]);
+    const target = steps[targetIndex];
+    if (!target.check) {
+      throw new ValidationError('Question steps have no check to test.');
     }
 
-    const check = input.stepId !== undefined ? await this.savedTaskCheck(labId, input.stepId) : input.check;
-    if (!check) {
-      throw new ValidationError('Provide exactly one of stepId or check.');
+    let instance = await this.deps.repo.findAnyActiveInstanceForUser(actor.userId);
+    if (instance && instance.labId !== labId) {
+      throw new ConflictError('You already have an active lab environment. Terminate it first.', [
+        { code: ERROR_CODES.INSTANCE_ALREADY_ACTIVE, instanceId: instance.instanceId, labId: instance.labId },
+      ]);
+    }
+    let runtime: Awaited<ReturnType<AdminLabServiceDeps['labs']['describeRuntime']>> = null;
+    if (instance && !input.reset && instance.status === 'running') {
+      runtime = await this.deps.labs.describeRuntime(instance.instanceId);
     }
 
-    const outcome = await this.deps.checks.evaluate(input.instanceId, check);
+    let fresh = false;
+    let instanceId: number;
+    let terminalWsUrl: string;
+    let services: AdminTestRunDto['services'];
+    if (instance && runtime) {
+      instanceId = instance.instanceId;
+      terminalWsUrl = runtime.terminalWsUrl ?? '';
+      services = runtime.services;
+    } else {
+      if (instance) {
+        await this.deps.labs.terminateInstance(actor.userId, instance.instanceId, 'admin test-run reset');
+        instance = null;
+      }
+      const provisioned = await this.deps.labs.provisionInstance(actor.userId, labId, null, { allowInactive: true });
+      fresh = true;
+      instanceId = provisioned.instanceId;
+      terminalWsUrl = provisioned.terminalWsUrl;
+      services = provisioned.services;
+    }
+
+    const ranSetupFor: string[] = [];
+    for (const step of steps.slice(0, targetIndex + 1)) {
+      if (step.setup.length > 0) {
+        await this.deps.checks.runSetup(instanceId, step.setup);
+        ranSetupFor.push(step.id);
+      }
+    }
+    const outcome = await this.deps.checks.evaluate(instanceId, target.check);
     crashAudit(actor, AUDIT_ACTIONS.TEST_LAB_CHECK, 'lab', labId, {
-      instanceId: input.instanceId,
-      stepId: input.stepId ?? null,
+      instanceId,
+      stepId: input.stepId,
       passed: outcome.passed,
+      fresh,
     });
     return {
-      result: {
-        passed: outcome.passed,
-        reason: outcome.reason,
-        exitCode: outcome.exitCode,
-        statusCode: outcome.statusCode,
-        durationMs: outcome.durationMs,
-        stdout: truncateOutput(outcome.stdout),
-        stderr: truncateOutput(outcome.stderr),
-      },
+      passed: outcome.passed,
+      reason: outcome.reason,
+      output: truncateOutput(`${outcome.stdout}${outcome.stderr}`),
+      exitCode: outcome.exitCode,
+      statusCode: outcome.statusCode,
+      durationMs: outcome.durationMs,
+      ranSetupFor,
+      stepId: input.stepId,
+      instanceId,
+      fresh,
+      terminalWsUrl,
+      services,
     };
   }
 
@@ -875,10 +1002,10 @@ export class AdminLabService {
    */
   private async upsertProLabRow(
     executor: DbOrTx,
-    input: { labId: number; networkIpRange: string | null; totalMachines: number; spec: StoredLabSpec | null },
+    input: { labId: number; networkIpRange: string | null; totalMachines: number; spec: LabSpecV3 | null },
   ): Promise<void> {
     const specJson = input.spec === null ? null : JSON.stringify(input.spec);
-    const requiredRootCount = input.spec?.steps.length ?? 0;
+    const requiredRootCount = input.spec ? countSteps(input.spec) : 0;
     await executor.execute(sql`
       INSERT INTO pro_labs (lab_id, network_ip_range, total_machines, required_root_count, flag_values)
       VALUES (${input.labId}, ${input.networkIpRange}, ${input.totalMachines}, ${requiredRootCount}, CAST(${specJson} AS JSON))
@@ -891,13 +1018,13 @@ export class AdminLabService {
   /** Warnings for saved step ids that disappeared while learners had passed them. */
   private async removedStepWarnings(
     labId: number,
-    previous: LabSpecV2 | null,
+    previous: LabSpec | null,
     next: StoredLabSpec,
   ): Promise<string[]> {
     if (!previous) {
       return [];
     }
-    const nextIds = new Set(next.steps.map((step) => step.id));
+    const nextIds = new Set(next.tasks.flatMap((task) => task.steps.map((step) => step.id)));
     const removedIds = previous.steps.map((step) => step.id).filter((id) => !nextIds.has(id));
     const warnings: string[] = [];
     for (const stepId of removedIds) {
@@ -924,35 +1051,59 @@ export class AdminLabService {
     return Number(rows[0]?.total ?? 0);
   }
 
-  /** The saved task check of a step (the spec is evaluated, never a client-supplied one). */
-  private async savedTaskCheck(labId: number, stepId: string): Promise<LabStepCheck> {
-    const stored = await this.loadStoredSpec(labId);
-    if (!stored.spec) {
-      throw new ConflictError('The lab spec is not ready.', [{ code: ERROR_CODES.LAB_NOT_READY }]);
+  /** 409 `LAB_IN_USE` (with `liveInstances`) when learners run the lab and the admin did not confirm. */
+  private async assertConfirmedIfLive(labId: number, confirm: boolean): Promise<number> {
+    const { activeInstances } = await this.deps.repo.countLabUsage(labId);
+    if (activeInstances > 0 && !confirm) {
+      throw liveInstancesConflict(activeInstances);
     }
-    const step = stored.spec.steps.find((candidate) => candidate.id === stepId);
-    if (!step) {
-      throw new NotFoundError('Step not found.', [{ code: ERROR_CODES.STEP_NOT_FOUND }]);
-    }
-    if (!step.check) {
-      throw new ValidationError('Question steps have no check to test.');
-    }
-    return step.check;
+    return activeInstances;
   }
 
-  /** Publish gate: the slug must exist in the Labs catalog (a lab without an image can never be provisioned). */
-  private async assertCatalogLab(slug: string): Promise<void> {
-    if (!ITEM_SLUG_RE.test(slug)) {
-      throw new ConflictError('The lab slug is not in the Labs catalog.', [
-        { code: ERROR_CODES.CATALOG_LAB_NOT_FOUND },
-      ]);
+  private async assertImageExists(imageId: number | null | undefined): Promise<void> {
+    if (imageId === null || imageId === undefined) {
+      return;
     }
-    const manifest = await this.deps.orchestration.getCatalogLab(slug);
-    if (!manifest) {
-      throw new ConflictError('The lab slug is not in the Labs catalog.', [
-        { code: ERROR_CODES.CATALOG_LAB_NOT_FOUND },
-      ]);
+    const image = await this.deps.repo.findImageById(imageId);
+    if (!image) {
+      throw new NotFoundError('Lab image not found.', [{ code: ERROR_CODES.LAB_IMAGE_NOT_FOUND }]);
     }
+  }
+
+  /** `base`, `base-2`, `base-3`... the first slug no lab uses. */
+  private async uniqueSlug(base: string): Promise<string> {
+    const rows = await db
+      .select({ slug: labs.slug })
+      .from(labs)
+      .where(sql`${labs.slug} = ${base} OR ${labs.slug} LIKE ${`${base}-%`}`);
+    const taken = new Set(rows.map((row) => row.slug));
+    if (!taken.has(base)) {
+      return base;
+    }
+    for (let suffix = 2; suffix < 10_000; suffix += 1) {
+      const candidate = `${base}-${suffix}`;
+      if (!taken.has(candidate)) {
+        return candidate;
+      }
+    }
+    throw new ConflictError('Could not generate a unique lab slug.', [{ code: ERROR_CODES.SLUG_TAKEN }]);
+  }
+
+  /** `<name> (copy)`, `<name> (copy 2)`... within the 100 character name limit. */
+  private async uniqueCopyName(name: string): Promise<string> {
+    const rows = await db
+      .select({ labName: labs.labName })
+      .from(labs)
+      .where(sql`${labs.labName} LIKE ${`${name.slice(0, 80)}%`}`);
+    const taken = new Set(rows.map((row) => row.labName));
+    for (let n = 1; n < 1000; n += 1) {
+      const suffix = n === 1 ? ' (copy)' : ` (copy ${n})`;
+      const candidate = `${name.slice(0, 100 - suffix.length)}${suffix}`;
+      if (!taken.has(candidate)) {
+        return candidate;
+      }
+    }
+    throw new ConflictError('Could not generate a unique lab name.', [{ code: ERROR_CODES.SLUG_TAKEN }]);
   }
 
   private toAdminLabDto(row: LabRow, stored: StoredSpecState, usage: AdminLabUsageDto): AdminLabDto {
@@ -970,8 +1121,15 @@ export class AdminLabService {
       isPremium: row.isPremium,
       estimatedHours: row.estimatedHours,
       networkDiagramUrl: row.networkDiagramUrl,
+      imageId: row.imageId,
+      imageName: row.imageName,
+      cpuCores: row.cpuCores,
+      ramMb: row.ramMb,
+      hasWalkthrough: row.hasWalkthrough,
       specStatus: stored.status,
+      taskCount: stored.spec?.tasks.length ?? 0,
       stepCount: stored.spec?.steps.length ?? 0,
+      ready: isLabReady({ flagValues: stored.raw, imageId: row.imageId, imageIsActive: row.imageIsActive }),
       usage,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
