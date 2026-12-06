@@ -33,6 +33,7 @@ import { emailService } from '../../../shared/services/email.service';
 import { auditLogService } from '../../admin/services/audit-log.service';
 import type {
   AdminOrgListDto,
+  AdminOrgListFilters,
   InvitationDto,
   MyOrgDto,
   OrgAdminDetailDto,
@@ -40,6 +41,8 @@ import type {
   OrgCreatedDto,
   OrganizationDto,
   OrgUserDto,
+  OrgUserListQuery,
+  OrgUserPageDto,
   OrgUserDetailDto,
   ProfessorDto,
 } from '../dto/org.dto';
@@ -201,8 +204,8 @@ export class OrgService {
     };
   }
 
-  async listOrgsAdmin(page: number, pageSize: number, search: string | undefined): Promise<AdminOrgListDto> {
-    return this.deps.orgs.listAdmin(page, pageSize, search);
+  async listOrgsAdmin(page: number, pageSize: number, filters: AdminOrgListFilters = {}): Promise<AdminOrgListDto> {
+    return this.deps.orgs.listAdmin(page, pageSize, filters);
   }
 
   async getOrgAdminDetail(orgId: number): Promise<OrgAdminDetailDto> {
@@ -1117,6 +1120,58 @@ export class OrgService {
         completedModules: progressMap.get(u.userId) || 0,
       };
     });
+  }
+
+  /**
+   * One page of org members with role/search filters and sorting. Membership is unioned from
+   * several sources in `listOrgUsers`, so paging happens after that aggregation; the response
+   * stays small even for large organizations.
+   */
+  async listOrgUsersPage(actor: OrgActor, orgId: number, query: OrgUserListQuery): Promise<OrgUserPageDto> {
+    const all = await this.listOrgUsers(actor, orgId);
+    const roleCounts = { all: all.length, org_admin: 0, professor: 0, org_student: 0 };
+    for (const member of all) roleCounts[member.role] += 1;
+
+    const needle = query.search?.toLowerCase() ?? '';
+    const filtered = all.filter(
+      (member) =>
+        (!query.role || member.role === query.role) &&
+        (needle === '' ||
+          (member.fullName ?? '').toLowerCase().includes(needle) ||
+          member.email.toLowerCase().includes(needle) ||
+          (member.username ?? '').toLowerCase().includes(needle)),
+    );
+
+    const key = (member: OrgUserDto): string | number => {
+      switch (query.sortBy) {
+        case 'role':
+          return member.role;
+        case 'classes':
+          return member.classes.length;
+        case 'enrolledAt':
+          return member.enrolledAt;
+        default:
+          return (member.fullName ?? member.email).toLowerCase();
+      }
+    };
+    const direction = query.sortDir === 'desc' ? -1 : 1;
+    filtered.sort((a, b) => {
+      const va = key(a);
+      const vb = key(b);
+      if (va < vb) return -direction;
+      if (va > vb) return direction;
+      return a.userId - b.userId;
+    });
+
+    const start = (query.page - 1) * query.pageSize;
+    return {
+      data: filtered.slice(start, start + query.pageSize),
+      page: query.page,
+      pageSize: query.pageSize,
+      total: filtered.length,
+      totalPages: Math.ceil(filtered.length / query.pageSize),
+      roleCounts,
+    };
   }
 
   async getOrgUserDetail(actor: OrgActor, orgId: number, targetUserId: number): Promise<OrgUserDetailDto> {

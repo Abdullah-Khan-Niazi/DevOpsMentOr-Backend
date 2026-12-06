@@ -135,21 +135,27 @@ export class ClassService {
 
   /** Class lists are scoped by the caller's role: admins see the org, a
    * professor sees only owned/assigned classes, a student only enrollments. */
-  async listClasses(actor: OrgActor, orgId: number, page: number, pageSize: number) {
+  async listClasses(actor: OrgActor, orgId: number, page: number, pageSize: number, search?: string) {
     const roles = new Set(actor.roles ?? []);
     if (roles.has(ROLES.PLATFORM_ADMIN) || roles.has(ROLES.ORG_ADMIN)) {
-      return this.deps.classes.listByOrg(orgId, page, pageSize);
+      return this.deps.classes.listByOrg(orgId, page, pageSize, undefined, search);
     }
     if (roles.has(ROLES.PROFESSOR)) {
-      return this.deps.classes.listByOrg(orgId, page, pageSize, {
-        userId: actor.userId,
-        scope: 'professor',
-      });
+      return this.deps.classes.listByOrg(
+        orgId,
+        page,
+        pageSize,
+        { userId: actor.userId, scope: 'professor' },
+        search,
+      );
     }
-    return this.deps.classes.listByOrg(orgId, page, pageSize, {
-      userId: actor.userId,
-      scope: 'student',
-    });
+    return this.deps.classes.listByOrg(
+      orgId,
+      page,
+      pageSize,
+      { userId: actor.userId, scope: 'student' },
+      search,
+    );
   }
 
   /** Task 3: reusable class join code stored in Redis with a hard TTL. */
@@ -491,11 +497,17 @@ export class ClassService {
     });
   }
 
-  async getClassRoster(classId: number, page: number, pageSize: number, includeInactive: boolean): Promise<RosterDto> {
+  async getClassRoster(
+    classId: number,
+    page: number,
+    pageSize: number,
+    includeInactive: boolean,
+    search?: string,
+  ): Promise<RosterDto> {
     if (!(await this.deps.classes.findById(classId))) {
       throw new NotFoundError('Class not found.');
     }
-    const roster = await this.deps.members.roster(classId, page, pageSize, includeInactive);
+    const roster = await this.deps.members.roster(classId, page, pageSize, includeInactive, search);
     return {
       data: roster.data.map((row) => ({
         userId: row.userId,
