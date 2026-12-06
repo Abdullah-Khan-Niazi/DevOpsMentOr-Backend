@@ -14,13 +14,18 @@ import { adminGamificationRouter, gamificationRouter } from '../features/gamific
 import { adminNotificationsRouter, notificationsRouter } from '../features/notifications';
 import { adminModerationRouter, communityRouter } from '../features/community';
 import { adminOperationsRouter, operationsRouter } from '../features/operations';
-import { adminAnalyticsRouter } from '../features/analytics';
+import { adminAnalyticsRouter, telemetryRouter } from '../features/analytics';
 import { billingRoutes } from '../features/billing';
+import { adminContentRoutes } from '../features/content';
+import { adminMediaRouter } from '../features/media';
 
 export function registerRoutes(): Router {
   const router = Router();
 
   router.use('/auth', authRoutes);
+  // Public beacon: mounted before the '/'-mounted routers whose router-level
+  // `authenticate` would otherwise reject anonymous callers.
+  router.use('/telemetry', telemetryRouter);
   router.use('/users', userRoutes);
   router.use('/skills', skillRoutes);
   router.use('/countries', countryRoutes);
@@ -33,6 +38,8 @@ export function registerRoutes(): Router {
   router.use('/', orgRoutes);
   router.use('/curriculum', curriculumRoutes);
   router.use('/admin', adminCurriculumRoutes);
+  router.use('/admin', adminContentRoutes);
+  router.use('/admin', adminMediaRouter);
   router.use('/progress', progressRouter);
   router.use('/admin', adminProgressRouter);
   router.use(labsRouter);

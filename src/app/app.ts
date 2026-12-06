@@ -12,6 +12,7 @@ import { errorMiddleware, notFoundMiddleware } from '../shared/middleware';
 import { sendSuccess } from '../shared/utils';
 import { UPLOAD_DIR } from '../features/users/services/upload.service';
 import { systemTelemetryService } from '../shared/services/system-telemetry.service';
+import { requestMetricsMiddleware } from '../shared/observability';
 
 /** Upload extensions served inline; everything else is forced to download. */
 const INLINE_UPLOAD_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
@@ -109,6 +110,9 @@ export function createApp() {
       maxAge: 600,
     }),
   );
+  // Route-template request metrics (in-house observability). Registered before
+  // the body parsers so malformed-JSON 400s are counted too.
+  app.use(requestMetricsMiddleware);
   app.use(`${env.API_PREFIX}/billing/webhooks/stripe`, express.raw({ type: 'application/json' }));
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true }));
