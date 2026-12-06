@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { sendSuccess } from '../../../shared/utils';
+import type { OrgStudentProgressQuery } from '../dto/progress.dto';
 import { progressService, type ProgressActor } from '../services/ProgressService';
 
 function userId(req: Request): number {
@@ -101,6 +102,22 @@ export class ProgressController {
 
   /** F5-API-11 */
   async getOrgStudents(req: Request, res: Response): Promise<Response> {
+    const query = req.query as unknown as Partial<OrgStudentProgressQuery>;
+    if (query.page !== undefined) {
+      const result = await progressService.getOrgStudentsProgressPage(
+        Number(req.params.orgId),
+        actorFrom(req),
+        {
+          page: Number(query.page),
+          pageSize: Number(query.pageSize ?? 20),
+          search: query.search || undefined,
+          sortBy: query.sortBy ?? 'fullName',
+          sortDir: query.sortDir ?? 'asc',
+        },
+        selectedCourseId(req),
+      );
+      return sendSuccess(res, result, 'Organization progress retrieved successfully.');
+    }
     const students = await progressService.getOrgStudentsProgress(
       Number(req.params.orgId),
       actorFrom(req),
