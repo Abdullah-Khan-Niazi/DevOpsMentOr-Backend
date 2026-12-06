@@ -22,7 +22,7 @@ interface Scenario {
   userAnswers: Array<Record<string, unknown> & { attemptId: number; questionId: number }>;
   staged: Array<{ details: Record<string, unknown>; createdAt: Date }>;
   penaltyRows: Array<{ description: string; pointsChange: number }>;
-  labNames: Array<{ labId: number; labName: string }>;
+  imageNames: Array<{ imageId: number; name: string }>;
   nextId: number;
   writes: Array<{ op: 'insert' | 'update'; table: string; values: Record<string, unknown> }>;
 }
@@ -72,8 +72,8 @@ vi.mock('../../../src/app/database', async () => {
       }
       case 'points_history':
         return keys.join() === 'balance' ? [{ balance: 40 }] : s.penaltyRows;
-      case 'labs':
-        return s.labNames;
+      case 'lab_images':
+        return s.imageNames;
       default:
         return [];
     }
@@ -169,13 +169,13 @@ vi.mock('../../../src/features/orgs/services/course-access.service', () => ({
   courseAccessService: { getCourseAccess: vi.fn() },
 }));
 vi.mock('../../../src/features/labs/services/LabService', () => ({
-  labService: { getActiveInstance: vi.fn(), provisionInstance: vi.fn() },
+  labService: { describeRuntime: vi.fn(), provisionImageInstance: vi.fn(), terminateInstance: vi.fn() },
 }));
 vi.mock('../../../src/features/labs/services/LabCheckService', () => ({
   labCheckService: { runSetup: vi.fn(), readHistoryCount: vi.fn(), evaluate: vi.fn() },
 }));
 vi.mock('../../../src/features/labs/repositories/labs.repository', () => ({
-  labsRepository: { findInstanceForUser: vi.fn() },
+  labsRepository: { findInstanceForUser: vi.fn(), findAnyActiveInstanceForUser: vi.fn() },
 }));
 vi.mock('../../../src/features/curriculum/services/CurriculumService', () => ({
   curriculumService: { getQuizById: vi.fn() },
@@ -183,8 +183,9 @@ vi.mock('../../../src/features/curriculum/services/CurriculumService', () => ({
 
 /* ── Fixtures ──────────────────────────────────────────────────────────── */
 
-const USER = 9;
 const ATTEMPT = 100;
+const USER = 9;
+
 const NOW = Date.now();
 
 const quizMeta = (overrides: Record<string, unknown> = {}) => ({
@@ -203,11 +204,11 @@ const answer = (questionId: number, answerId: number, answerText: string, isCorr
 
 const terminalAnswerConfig = {
   wrongPenalty: 2, guessPenalty: 5, instructions: 'Find it.',
-  terminal: { labId: 3, mode: 'answer', answerFormat: 'text', setup: ['echo SETUPSECRET'] },
+  terminal: { imageId: 3, mode: 'answer', answerFormat: 'text', setup: ['echo SETUPSECRET'] },
 };
 const terminalCheckConfig = {
   wrongPenalty: 3, guessPenalty: 0,
-  terminal: { labId: 3, mode: 'check', answerFormat: null, setup: [], check: { type: 'command', command: 'echo CHECKSECRET', expect: { mode: 'exitCode', value: 0 } } },
+  terminal: { imageId: 3, mode: 'check', answerFormat: null, setup: [], check: { type: 'command', command: 'echo CHECKSECRET', expect: { mode: 'exitCode', value: 0 } } },
 };
 
 function baseQuestions() {
@@ -234,8 +235,9 @@ const openAttempt = (overrides: Record<string, unknown> = {}) => ({
   startedAt: new Date(NOW - 60_000), completedAt: null, timeTakenSeconds: null, ...overrides,
 });
 
+/** The attempt's live terminal instance as the repository reports it. */
 const instance = (overrides: Record<string, unknown> = {}) => ({
-  instanceId: 77, labId: 3, status: 'running', terminalWsUrl: 'wss://t/77', expiresAt: '2030-01-01T00:00:00.000Z', ...overrides,
+  instanceId: 77, labId: null, imageId: 3, quizAttemptId: ATTEMPT, status: 'running', expiresAt: new Date('2030-01-01T00:00:00.000Z'), ...overrides,
 });
 
 function makeRepo() {
@@ -263,7 +265,7 @@ beforeEach(() => {
   fake.calls = [];
   fake.s = {
     quiz: quizMeta(), questions: baseQuestions(), answerRows: baseAnswers(), attempts: [], userAnswers: [], staged: [],
-    penaltyRows: [], labNames: [{ labId: 3, labName: 'Linux Lab' }], nextId: 500, writes: [],
+    penaltyRows: [], imageNames: [{ imageId: 3, name: 'Linux Image' }], nextId: 500, writes: [],
   };
   vi.mocked(awardService.withUserLock).mockImplementation((async (_u: number, fn: (tx: unknown) => unknown) => {
     fake.calls.push('lock');
@@ -275,11 +277,13 @@ beforeEach(() => {
   })) as never);
   vi.mocked(awardService.balance).mockResolvedValue(100 as never);
   vi.mocked(courseAccessService.getCourseAccess).mockResolvedValue({ canAccess: true, reason: 'free', message: null } as never);
-  vi.mocked(labService.getActiveInstance).mockResolvedValue(null as never);
-  vi.mocked(labService.provisionInstance).mockImplementation((async () => { fake.calls.push('provision'); return instance(); }) as never);
+  vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(null as never);
+  vi.mocked(labService.describeRuntime).mockResolvedValue({ terminalWsUrl: 'wss://t/77', services: [], status: 'running' } as never);
+  vi.mocked(labService.terminateInstance).mockResolvedValue({ instanceId: 77, status: 'terminated' } as never);
+  vi.mocked(labService.provisionImageInstance).mockImplementation((async () => { fake.calls.push('provision'); return { instanceId: 77, terminalWsUrl: 'wss://t/77', services: [], expiresAt: '2030-01-01T00:00:00.000Z' }; }) as never);
   vi.mocked(labCheckService.runSetup).mockResolvedValue(undefined as never);
   vi.mocked(labCheckService.readHistoryCount).mockResolvedValue(10 as never);
-  vi.mocked(labsRepository.findInstanceForUser).mockResolvedValue({ instanceId: 77, labId: 3, status: 'running' } as never);
+  vi.mocked(labsRepository.findInstanceForUser).mockResolvedValue({ instanceId: 77, imageId: 3, quizAttemptId: ATTEMPT, status: 'running' } as never);
   vi.mocked(redisClient.set).mockResolvedValue('OK' as never);
 });
 
@@ -407,7 +411,7 @@ describe('learner DTO', () => {
     expect(byId.get(13)?.penalties).toEqual({ wrongAnswer: 2, guess: 5 });
     expect(byId.get(14)?.penalties).toEqual({ wrongAnswer: 3, guess: 0 });
     expect(byId.get(15)?.penalties).toEqual({ wrongAnswer: 0, guess: 0 });
-    expect(byId.get(13)?.terminal).toMatchObject({ labId: 3, labName: 'Linux Lab', mode: 'answer', answerFormat: 'text', staged: null });
+    expect(byId.get(13)?.terminal).toMatchObject({ imageId: 3, imageName: 'Linux Image', mode: 'answer', answerFormat: 'text', staged: null });
   });
 
   it('populates terminal.staged once the question has been staged', async () => {
@@ -528,7 +532,7 @@ describe('QuizAttemptService.submitAnswer', () => {
       vi.mocked(awardService.apply).mockImplementation((async (_t: unknown, i: { points: number }) => ({ applied: true, historyId: 1, pointsChange: i.points, balance: 1 })) as never);
       vi.mocked(awardService.balance).mockResolvedValue(1 as never);
       vi.mocked(courseAccessService.getCourseAccess).mockResolvedValue({ canAccess: true } as never);
-      vi.mocked(labsRepository.findInstanceForUser).mockResolvedValue({ instanceId: 77, labId: 3, status: 'running' } as never);
+      vi.mocked(labsRepository.findInstanceForUser).mockResolvedValue({ instanceId: 77, imageId: 3, quizAttemptId: ATTEMPT, status: 'running' } as never);
       fake.s.userAnswers = [];
       vi.mocked(labCheckService.readHistoryCount).mockResolvedValue(14 as never);
       const worked = await makeService().service.submitAnswer(USER, ATTEMPT, { questionId: 13, response: { type: 'text', text: 'ANSWERSECRET' } });
@@ -548,7 +552,7 @@ describe('QuizAttemptService.submitAnswer', () => {
 
     it('409s TERMINAL_NOT_STAGED when the staged instance is no longer running', async () => {
       fake.s.staged = [staged];
-      vi.mocked(labsRepository.findInstanceForUser).mockResolvedValue({ instanceId: 77, labId: 3, status: 'terminated' } as never);
+      vi.mocked(labsRepository.findInstanceForUser).mockResolvedValue({ instanceId: 77, imageId: 3, quizAttemptId: ATTEMPT, status: 'terminated' } as never);
       await expect(makeService().service.submitAnswer(USER, ATTEMPT, { questionId: 13, response: { type: 'text', text: 'x' } }))
         .rejects.toMatchObject({ errors: [{ code: 'TERMINAL_NOT_STAGED' }] });
     });
@@ -642,7 +646,7 @@ describe('QuizAttemptService.stageTerminal', () => {
   it('provisions OUTSIDE the user lock, runs setup, and records the history count under the lock', async () => {
     const { service } = makeService();
     const stage = await service.stageTerminal(USER, ATTEMPT, 13, 'EU');
-    expect(labService.provisionInstance).toHaveBeenCalledWith(USER, 3, 'EU');
+    expect(labService.provisionImageInstance).toHaveBeenCalledWith(USER, 3, { quizAttemptId: ATTEMPT, quizId: 30 }, 'EU');
     expect(fake.calls.indexOf('provision')).toBeLessThan(fake.calls.indexOf('lock'));
     expect(labCheckService.runSetup).toHaveBeenCalledWith(77, ['echo SETUPSECRET']);
     expect(activityLogService.recordEvent).toHaveBeenCalledWith(
@@ -655,28 +659,37 @@ describe('QuizAttemptService.stageTerminal', () => {
     expect(JSON.stringify(stage)).not.toContain('SETUPSECRET');
   });
 
-  it('reuses the running instance of the same lab without provisioning', async () => {
-    vi.mocked(labService.getActiveInstance).mockResolvedValue(instance() as never);
+  it('reuses the attempt\'s running instance of the same image without provisioning', async () => {
+    vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(instance({ quizAttemptId: ATTEMPT }) as never);
     const stage = await makeService().service.stageTerminal(USER, ATTEMPT, 13);
-    expect(labService.provisionInstance).not.toHaveBeenCalled();
+    expect(labService.provisionImageInstance).not.toHaveBeenCalled();
     expect(stage.provisioned).toBe(false);
     expect(stage.instanceId).toBe(77);
   });
 
   it('is idempotent on the same running instance: the second stage reruns no setup', async () => {
-    vi.mocked(labService.getActiveInstance).mockResolvedValue(instance() as never);
+    vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(instance({ quizAttemptId: ATTEMPT }) as never);
     fake.s.staged = [{ details: { attemptId: ATTEMPT, questionId: 13, instanceId: 77, historyCount: 10 }, createdAt: new Date('2026-02-01T10:00:00Z') }];
     const stage = await makeService().service.stageTerminal(USER, ATTEMPT, 13);
     expect(labCheckService.runSetup).not.toHaveBeenCalled();
     expect(stage.stagedAt).toBe('2026-02-01T10:00:00.000Z');
   });
 
-  it('409s INSTANCE_ALREADY_ACTIVE when the learner runs a different lab or a non-running instance', async () => {
-    vi.mocked(labService.getActiveInstance).mockResolvedValue(instance({ labId: 9 }) as never);
+  it('409s INSTANCE_ALREADY_ACTIVE when the learner runs a lab or another attempt\'s terminal', async () => {
+    vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(instance({ labId: 9, imageId: null, quizAttemptId: null }) as never);
     await expect(makeService().service.stageTerminal(USER, ATTEMPT, 13)).rejects.toMatchObject({ statusCode: 409, errors: [{ code: 'INSTANCE_ALREADY_ACTIVE' }] });
-    vi.mocked(labService.getActiveInstance).mockResolvedValue(instance({ status: 'stopped' }) as never);
+    vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(instance({ quizAttemptId: ATTEMPT + 1 }) as never);
     await expect(makeService().service.stageTerminal(USER, ATTEMPT, 13)).rejects.toMatchObject({ errors: [{ code: 'INSTANCE_ALREADY_ACTIVE' }] });
-    expect(labService.provisionInstance).not.toHaveBeenCalled();
+    expect(labService.provisionImageInstance).not.toHaveBeenCalled();
+    expect(labService.terminateInstance).not.toHaveBeenCalled();
+  });
+
+  it('replaces the attempt\'s instance when the question needs another image (one instance per attempt)', async () => {
+    vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(instance({ quizAttemptId: ATTEMPT, imageId: 8 }) as never);
+    const stage = await makeService().service.stageTerminal(USER, ATTEMPT, 13);
+    expect(labService.terminateInstance).toHaveBeenCalledWith(USER, 77, expect.any(String));
+    expect(labService.provisionImageInstance).toHaveBeenCalledWith(USER, 3, { quizAttemptId: ATTEMPT, quizId: 30 }, null);
+    expect(stage.provisioned).toBe(true);
   });
 
   it('409s STEP_STAGE_IN_PROGRESS when the Redis mutex is held, and 404s a non-terminal question', async () => {
@@ -689,7 +702,7 @@ describe('QuizAttemptService.stageTerminal', () => {
   it('refuses to stage a question that was already answered', async () => {
     fake.s.userAnswers = [{ userAnswerId: 1, attemptId: ATTEMPT, questionId: 13, isCorrect: true, pointsEarned: 20 }];
     await expect(makeService().service.stageTerminal(USER, ATTEMPT, 13)).rejects.toMatchObject({ errors: [{ code: 'QUESTION_ALREADY_ANSWERED' }] });
-    expect(labService.provisionInstance).not.toHaveBeenCalled();
+    expect(labService.provisionImageInstance).not.toHaveBeenCalled();
   });
 });
 

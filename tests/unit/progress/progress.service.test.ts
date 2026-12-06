@@ -342,13 +342,13 @@ describe('ProgressService', () => {
       ]);
       repo.countPassedLabSteps.mockResolvedValueOnce(new Map([[3, 1]]));
       repo.listLabSpecValues.mockResolvedValueOnce(new Map([[3, {
-        version: 2, mode: 'guided', scenario: { intro: '', setup: [] }, completionBonus: 50,
-        steps: [
+        version: 3, mode: 'guided', scenario: { intro: '', setup: [] }, completionBonus: 50,
+        tasks: [{ id: 't1', title: 'Task', instructions: '', steps: [
           { id: 's1', title: 'One', instructions: 'Do it.', kind: 'task', setup: [], hints: [], points: 25,
             check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 }, timeoutMs: 15000 } },
           { id: 's2', title: 'Two', instructions: 'Do it.', kind: 'task', setup: [], hints: [], points: 25,
             check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 }, timeoutMs: 15000 } },
-        ],
+        ] }],
       }]]));
       repo.quizAttemptStats.mockResolvedValueOnce(new Map([[4, { isPassed: true, bestScore: 80, attemptsUsedToday: 2 }]]));
       const { service } = makeService(repo);

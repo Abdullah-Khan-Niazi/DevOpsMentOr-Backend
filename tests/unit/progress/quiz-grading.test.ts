@@ -64,18 +64,18 @@ const bucketQuestion = question({
 
 const terminalCheck = question({
   questionType: 'terminal',
-  config: { terminal: { labId: 5, mode: 'check', answerFormat: null, setup: [] } },
+  config: { terminal: { imageId: 5, mode: 'check', answerFormat: null, setup: [] } },
 });
 
 const terminalChoice = question({
   questionType: 'terminal',
-  config: { terminal: { labId: 5, mode: 'answer', answerFormat: 'choice', setup: [] } },
+  config: { terminal: { imageId: 5, mode: 'answer', answerFormat: 'choice', setup: [] } },
   answers: [answer(1, { isCorrect: true }), answer(2)],
 });
 
 const terminalText = question({
   questionType: 'terminal',
-  config: { terminal: { labId: 5, mode: 'answer', answerFormat: 'text', setup: [] } },
+  config: { terminal: { imageId: 5, mode: 'answer', answerFormat: 'text', setup: [] } },
   answers: [answer(1, { answerText: 'ls -la', isCorrect: true })],
 });
 
