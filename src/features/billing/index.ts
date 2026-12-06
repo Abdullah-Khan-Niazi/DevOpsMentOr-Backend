@@ -6,6 +6,7 @@ export { paymentMethodService } from './services/payment-method.service';
 export { couponService } from './services/coupon.service';
 export { orderService } from './services/order.service';
 export { invoiceService } from './services/invoice.service';
+export { orgBillingService } from './services/org-billing.service';
 export { entitlementService } from './services/entitlement.service';
 export { planService } from './services/plan.service';
 export { adminBillingService } from './services/admin-billing.service';

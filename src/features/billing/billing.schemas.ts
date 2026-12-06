@@ -141,6 +141,14 @@ export const PaginatedQuerySchema = z
   })
   .strip();
 
+/** BIL-23: org billing overview invoice pagination. */
+export const OrgOverviewQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).default(1),
+    pageSize: z.coerce.number().int().min(1).max(100).default(10),
+  })
+  .strip();
+
 /** Admin search query (BIL-15, BIL-17). */
 export const AdminSearchQuerySchema = PaginatedQuerySchema.extend({
   search: z.string().max(255).optional(),
