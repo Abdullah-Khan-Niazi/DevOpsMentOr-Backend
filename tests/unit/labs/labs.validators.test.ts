@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   aiMentorMessageSchema,
   aiMentorQuerySchema,
-  catalogQuerySchema,
   checkStepBodySchema,
+  confirmQuerySchema,
   createLabSchema,
   createTrackSchema,
   provisionLabSchema,
@@ -11,11 +11,10 @@ import {
   emptyBodySchema,
   hintIndexParamSchema,
   hintRevealParamSchema,
-  importCatalogLabSchema,
   instanceStepParamSchema,
   saveLabSpecSchema,
   stepIdParamSchema,
-  testCheckSchema,
+  testRunSchema,
   validateLabSpecSchema,
   trackContentAttachSchema,
   trackContentPatchSchema,
@@ -55,15 +54,10 @@ describe('validators (AC-09 + §07 shapes)', () => {
   });
 
   describe('createLabSchema', () => {
-    it('requires proLabConfig for pro_lab labs', () => {
-      expect(() =>
-        createLabSchema.parse({
-          labName: 'Docker',
-          slug: 'docker',
-          difficultyId: 1,
-          labType: 'pro_lab',
-        }),
-      ).toThrow();
+    it('needs no slug (generated) and defaults labType to pro_lab', () => {
+      const out = createLabSchema.parse({ labName: 'Docker Basics', difficultyId: 1, imageId: 2 });
+      expect(out.slug).toBeUndefined();
+      expect(out.labType).toBe('pro_lab');
     });
 
     it('requires sherlockConfig for sherlock labs', () => {
@@ -83,11 +77,15 @@ describe('validators (AC-09 + §07 shapes)', () => {
         slug: 'docker-deep-dive',
         difficultyId: 1,
         labType: 'pro_lab',
-        proLabConfig: { totalMachines: 2, requiredRootCount: 1 },
+        imageId: 3,
+        cpuCores: 2,
+        ramMb: 2048,
       });
       expect(out.isPremium).toBe(false);
       expect(out.estimatedHours).toBe(0);
-      expect(out.proLabConfig?.networkIpRange).toBeUndefined();
+      expect(out).toMatchObject({ imageId: 3, cpuCores: 2, ramMb: 2048 });
+      expect(() => createLabSchema.parse({ labName: 'Docker', difficultyId: 1, cpuCores: 9 })).toThrow();
+      expect(() => createLabSchema.parse({ labName: 'Docker', difficultyId: 1, ramMb: 100 })).toThrow();
     });
 
     it('rejects an invalid slug', () => {
@@ -103,15 +101,15 @@ describe('validators (AC-09 + §07 shapes)', () => {
   });
 
   describe('lab slugs (C1)', () => {
-    it('accepts catalog CxxMxxLxx slugs and lowercase kebab slugs', () => {
-      expect(updateLabSchema.parse({ slug: 'C01M03L01' }).slug).toBe('C01M03L01');
+    it('accepts lowercase kebab slugs, including seed slugs', () => {
+      expect(updateLabSchema.parse({ slug: 'c01-m03-git-basics' }).slug).toBe('c01-m03-git-basics');
       expect(updateLabSchema.parse({ slug: 'forensics-101' }).slug).toBe('forensics-101');
     });
 
     it('rejects mixed or malformed slugs', () => {
       expect(() => updateLabSchema.parse({ slug: 'Docker-Lab' })).toThrow();
-      expect(() => updateLabSchema.parse({ slug: 'C1M3L1' })).toThrow();
-      expect(() => updateLabSchema.parse({ slug: 'C01M03L01-x' })).toThrow();
+      expect(() => updateLabSchema.parse({ slug: 'C01M03L01' })).toThrow();
+      expect(() => updateLabSchema.parse({ slug: 'a--b' })).toThrow();
     });
   });
 
@@ -193,43 +191,28 @@ describe('validators (AC-09 + §07 shapes)', () => {
     });
   });
 
-  describe('catalog import and spec bodies', () => {
-    it('importCatalogLabSchema accepts only CxxMxxLxx slugs and rejects extras', () => {
-      expect(importCatalogLabSchema.parse({ slug: 'C01M01L01' }).slug).toBe('C01M01L01');
-      for (const bad of ['c01m01l01', 'C1M1L1', 'C01M01L01x', 'docker-lab', '']) {
-        expect(() => importCatalogLabSchema.parse({ slug: bad })).toThrow();
-      }
-      expect(() => importCatalogLabSchema.parse({ slug: 'C01M01L01', activate: true })).toThrow();
-    });
-
-    it('saveLabSpecSchema requires a valid v2 spec; validateLabSpecSchema accepts anything', () => {
-      expect(() => saveLabSpecSchema.parse({ spec: { version: 2 } })).toThrow();
+  describe('spec bodies, confirm and test-run', () => {
+    it('saveLabSpecSchema requires a spec key; validateLabSpecSchema accepts anything', () => {
       expect(() => saveLabSpecSchema.parse({})).toThrow();
+      expect(saveLabSpecSchema.parse({ spec: { version: 3 } })).toEqual({ spec: { version: 3 } });
       expect(validateLabSpecSchema.parse({ spec: { version: 1, junk: true } })).toEqual({ spec: { version: 1, junk: true } });
       expect(() => validateLabSpecSchema.parse({ spec: {}, other: 1 })).toThrow();
     });
 
-    it('catalogQuerySchema defaults unusedOnly to false and parses true', () => {
-      expect(catalogQuerySchema.parse({}).unusedOnly).toBe(false);
-      expect(catalogQuerySchema.parse({ unusedOnly: 'true' }).unusedOnly).toBe(true);
-      expect(() => catalogQuerySchema.parse({ unusedOnly: 'yes' })).toThrow();
-    });
-  });
-
-  describe('testCheckSchema (exactly one of stepId or check)', () => {
-    const check = { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } };
-
-    it('accepts stepId alone or a draft check alone', () => {
-      expect(testCheckSchema.parse({ instanceId: 3, stepId: 's1' })).toEqual({ instanceId: 3, stepId: 's1' });
-      expect(testCheckSchema.parse({ instanceId: 3, check }).check).toMatchObject({ type: 'command' });
+    it('confirmQuerySchema reads ?confirm=1|true as true and defaults to false', () => {
+      expect(confirmQuerySchema.parse({}).confirm).toBe(false);
+      expect(confirmQuerySchema.parse({ confirm: '1' }).confirm).toBe(true);
+      expect(confirmQuerySchema.parse({ confirm: 'true' }).confirm).toBe(true);
+      expect(confirmQuerySchema.parse({ confirm: '0' }).confirm).toBe(false);
+      expect(() => confirmQuerySchema.parse({ confirm: 'yes' })).toThrow();
     });
 
-    it('rejects both, neither, a bad draft check, a missing instance and unknown keys', () => {
-      expect(() => testCheckSchema.parse({ instanceId: 3 })).toThrow();
-      expect(() => testCheckSchema.parse({ instanceId: 3, stepId: 's1', check })).toThrow();
-      expect(() => testCheckSchema.parse({ instanceId: 3, check: { type: 'command' } })).toThrow();
-      expect(() => testCheckSchema.parse({ stepId: 's1' })).toThrow();
-      expect(() => testCheckSchema.parse({ instanceId: 3, stepId: 's1', extra: 1 })).toThrow();
+    it('testRunSchema takes a step id and an optional reset, nothing else', () => {
+      expect(testRunSchema.parse({ stepId: 's1' })).toEqual({ stepId: 's1' });
+      expect(testRunSchema.parse({ stepId: 's1', reset: true })).toEqual({ stepId: 's1', reset: true });
+      expect(() => testRunSchema.parse({})).toThrow();
+      expect(() => testRunSchema.parse({ stepId: 'S 1' })).toThrow();
+      expect(() => testRunSchema.parse({ stepId: 's1', instanceId: 3 })).toThrow();
     });
   });
 
@@ -249,11 +232,11 @@ describe('validators (AC-09 + §07 shapes)', () => {
   });
 
   describe('lab slug (create) and track difficulty', () => {
-    it('create requires difficultyId and accepts catalog slugs', () => {
+    it('create requires difficultyId and accepts kebab slugs', () => {
       expect(() => createTrackSchema.parse({ trackName: 'DevOps', slug: 'devops' })).toThrow();
       expect(
-        createLabSchema.parse({ labName: 'Linux', slug: 'C01M01L01', difficultyId: 1, labType: 'vip_lab' }).slug,
-      ).toBe('C01M01L01');
+        createLabSchema.parse({ labName: 'Linux', slug: 'c01-m01-linux', difficultyId: 1, labType: 'vip_lab' }).slug,
+      ).toBe('c01-m01-linux');
     });
   });
 });
