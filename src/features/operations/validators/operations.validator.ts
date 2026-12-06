@@ -31,17 +31,17 @@ export const fileIdParamSchema = z
 export const createEventSchema = z
   .object({
     title: z.string().min(1).max(255),
-    description: z.string().max(10000).optional(),
-    location: z.string().max(255).optional(),
+    description: z.string().max(10000).nullable().optional(),
+    location: z.string().max(255).nullable().optional(),
     eventType: z.enum(['webinar', 'workshop', 'competition', 'conference', 'meetup']),
     startTime: z.string().datetime(),
-    endTime: z.string().datetime().optional(),
-    timezone: z.string().max(50).optional(),
+    endTime: z.string().datetime().nullable().optional(),
+    timezone: z.string().max(50).nullable().optional(),
     maxAttendees: z.coerce.number().int().min(0).default(0),
     isFree: z.boolean().default(true),
     price: z.coerce.number().min(0).default(0),
-    registrationDeadline: z.string().datetime().optional(),
-    bannerUrl: z.string().max(255).optional(),
+    registrationDeadline: z.string().datetime().nullable().optional(),
+    bannerUrl: z.string().max(255).nullable().optional(),
     isActive: z.boolean().default(true),
   })
   .strip()
@@ -54,18 +54,30 @@ export const createEventSchema = z
 export const updateEventSchema = z
   .object({
     title: z.string().min(1).max(255).optional(),
-    description: z.string().max(10000).optional(),
-    location: z.string().max(255).optional(),
+    description: z.string().max(10000).nullable().optional(),
+    location: z.string().max(255).nullable().optional(),
     eventType: z.enum(['webinar', 'workshop', 'competition', 'conference', 'meetup']).optional(),
     startTime: z.string().datetime().optional(),
-    endTime: z.string().datetime().optional(),
-    timezone: z.string().max(50).optional(),
+    endTime: z.string().datetime().nullable().optional(),
+    timezone: z.string().max(50).nullable().optional(),
     maxAttendees: z.coerce.number().int().min(0).optional(),
     isFree: z.boolean().optional(),
     price: z.coerce.number().min(0).optional(),
-    registrationDeadline: z.string().datetime().optional(),
-    bannerUrl: z.string().max(255).optional(),
+    registrationDeadline: z.string().datetime().nullable().optional(),
+    bannerUrl: z.string().max(255).nullable().optional(),
     isActive: z.boolean().optional(),
+  })
+  .strip();
+
+/** `GET /api/admin/events` query: every event, cancelled ones included. */
+export const adminListEventsQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).default(1),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+    eventType: z.enum(['webinar', 'workshop', 'competition', 'conference', 'meetup']).optional(),
+    when: z.enum(['upcoming', 'past', 'all']).default('all'),
+    status: z.enum(['active', 'cancelled']).optional(),
+    search: z.string().trim().max(100).optional(),
   })
   .strip();
 
