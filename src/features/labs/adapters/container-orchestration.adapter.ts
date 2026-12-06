@@ -1,41 +1,65 @@
 import { z } from 'zod';
 import { env } from '../../../app/config';
-import { AppError, ERROR_CODES, NotFoundError, type ErrorCode } from '../../../shared/errors';
+import { AppError, ERROR_CODES } from '../../../shared/errors';
 import { HTTP_STATUS } from '../../../shared/constants';
 import { logger } from '../../../shared/logger';
-import { labStepSchema } from '../validators/lab-spec.validator';
 
 /**
- * Adapter for the Labs orchestrator (contracts §6.3, §7.0).
+ * Adapter for the Labs engine API v2 (contract §5).
  *
  * Every call: base URL only from `CONTAINER_ORCHESTRATION_API_URL`, `redirect:
  * 'error'`, bearer `CONTAINER_ORCHESTRATION_API_KEY`, `AbortSignal.timeout`,
- * responses validated with zod. Instance calls map failures to 503
- * `LAB_ENV_UNREACHABLE`; catalog calls map them to 503 `CATALOG_UNAVAILABLE`.
+ * responses validated with zod. Failures map to 503 `LAB_ENV_UNREACHABLE`.
  * Command text, command output and credentials are never logged; logs carry
- * only `{ code, status, instanceId | slug }`.
+ * only `{ code, status, instanceId }`.
  */
 
+export interface LabServiceEndpoint {
+  port: number;
+  label: string;
+  url: string;
+}
+
+export interface ContainerExposedPort {
+  port: number;
+  label: string;
+}
+
+/** Body of `POST /instances` (contract §5): the image comes from `lab_images`, the sizes from image defaults and lab overrides. */
 export interface ContainerInstanceInput {
-  labId: number;
-  labSlug: string;
   instanceId: number;
-  ramGb: number;
+  /** `lab_images.reference`. */
+  image: string;
   cpuCores: number;
-  diskGb: number;
+  ramMb: number;
+  shellUser: 'student' | 'root';
+  exposedPorts: ContainerExposedPort[];
+  requiresSysbox: boolean;
+  ttlSeconds: number;
 }
 
 export interface ContainerInstanceEndpoint {
-  hostname: string;
-  assignedIp: string;
-  sshPort: number;
-  terminalWsUrl: string;
+  terminalUrl: string;
+  services: LabServiceEndpoint[];
+  expiresAt: string | null;
 }
 
 export interface ContainerInstanceLookup {
-  terminalWsUrl: string;
-  hostPort: number;
+  terminalUrl: string | null;
+  services: LabServiceEndpoint[];
   status: string | null;
+}
+
+/** One toolchain image of `GET /images`. */
+export interface LabEngineImage {
+  name: string;
+  reference: string;
+  toolchain: string;
+  shellUser: 'student' | 'root';
+  exposedPorts: ContainerExposedPort[];
+  requiresSysbox: boolean;
+  description: string;
+  sizeBytes: number;
 }
 
 export interface ContainerCommandResult {
@@ -52,18 +76,40 @@ export interface ContainerHttpProbeResult {
 
 /* ── Response schemas ───────────────────────────────────────────────────── */
 
+const serviceEndpointSchema = z.object({
+  port: z.number().int().min(1).max(65535),
+  label: z.string(),
+  url: z.string(),
+});
+
 const instanceLookupSchema = z.object({
-  terminalWsUrl: z.string().url(),
-  hostPort: z.number().int().min(0).max(65535),
+  terminalUrl: z.string().nullable().optional().transform((value) => value ?? null),
+  services: z.array(serviceEndpointSchema).optional().transform((value) => value ?? []),
   status: z.string().nullable().optional().transform((value) => value ?? null),
 });
 
 const createInstanceSchema = z.object({
-  hostname: z.string(),
-  assignedIp: z.string(),
-  sshPort: z.number().int().min(0).max(65535),
-  terminalWsUrl: z.string().url(),
+  terminalUrl: z.string().min(1),
+  services: z.array(serviceEndpointSchema).default([]),
+  expiresAt: z.string().nullable().optional().transform((value) => value ?? null),
 });
+
+const engineImageSchema = z.object({
+  name: z.string().min(1),
+  reference: z.string().min(1),
+  toolchain: z.string().min(1),
+  shellUser: z.enum(['student', 'root']),
+  exposedPorts: z.array(z.object({ port: z.number().int().min(1).max(65535), label: z.string() })).default([]),
+  requiresSysbox: z.boolean().default(false),
+  description: z.string().nullable().optional().transform((value) => value ?? ''),
+  sizeBytes: z.number().min(0).default(0),
+});
+
+/** `GET /images`: a bare array or the usual `{ success, data }` envelope. */
+const imagesResponseSchema = z.union([
+  z.array(engineImageSchema),
+  z.object({ data: z.array(engineImageSchema) }).transform((body) => body.data),
+]);
 
 /**
  * Exec response. `exitCode` is required and never defaults to 0: a response
@@ -83,113 +129,6 @@ const httpProbeSchema = z.object({
   statusCode: z.number().int().min(0).max(999),
 });
 
-const CATALOG_SLUG_PATTERN = /^C\d{2}M\d{2}L\d{2}$/;
-const MODULE_SLUG_PATTERN = /^C\d{2}M\d{2}$/;
-const COURSE_SLUG_PATTERN = /^C\d{2}$/;
-
-const catalogStepSummarySchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  kind: z.enum(['task', 'question']),
-});
-
-/** One entry of `GET /catalog/labs` (no commands, hints or answers). */
-export const labsCatalogSummarySchema = z.object({
-  slug: z.string().regex(CATALOG_SLUG_PATTERN),
-  labId: z.number().int().positive(),
-  courseSlug: z.string().regex(COURSE_SLUG_PATTERN),
-  moduleSlug: z.string().regex(MODULE_SLUG_PATTERN),
-  moduleTitle: z.string(),
-  title: z.string(),
-  description: z.string(),
-  difficulty: z.string(),
-  category: z.string(),
-  estimatedHours: z.number(),
-  dockerImage: z.string(),
-  stepCount: z.number().int().min(0),
-  steps: z.array(catalogStepSummarySchema),
-});
-
-/** Full lab manifest (`GET /catalog/labs/:slug`). Steps are exactly `LabStepV2`. */
-export const labsManifestSchema = z.object({
-  slug: z.string().regex(CATALOG_SLUG_PATTERN),
-  labId: z.number().int().positive(),
-  courseSlug: z.string().regex(COURSE_SLUG_PATTERN),
-  moduleSlug: z.string().regex(MODULE_SLUG_PATTERN),
-  moduleTitle: z.string(),
-  title: z.string(),
-  description: z.string(),
-  estimatedHours: z.number(),
-  difficulty: z.string(),
-  category: z.string(),
-  dockerImage: z.string(),
-  mode: z.enum(['guided', 'break_fix']),
-  scenario: z.object({
-    intro: z.string(),
-    setup: z.array(z.string()),
-  }),
-  completionBonus: z.number().int().min(0),
-  steps: z.array(labStepSchema).min(1),
-});
-
-const trackMilestoneSchema = z.object({
-  name: z.string(),
-  description: z.string(),
-  triggerType: z.string(),
-  count: z.number().int().min(0),
-  points: z.number().int().min(0),
-});
-
-/** `src/definitions/catalog/track.json`. */
-const labsTrackSchema = z.object({
-  slug: z.string(),
-  trackName: z.string(),
-  description: z.string(),
-  milestones: z.array(trackMilestoneSchema),
-});
-
-/** `src/definitions/catalog/<NN>-<course>/course.json`. */
-const labsCourseSchema = z.object({
-  slug: z.string().regex(COURSE_SLUG_PATTERN),
-  order: z.number().int().positive(),
-  title: z.string(),
-  description: z.string(),
-  slidesKey: z.string().nullable(),
-  rewards: z.object({
-    moduleCompletePoints: z.number().int().min(0),
-    courseCompletePoints: z.number().int().min(0),
-    badge: z.object({
-      slug: z.string(),
-      name: z.string(),
-      description: z.string(),
-    }),
-  }),
-});
-
-/** `GET /catalog/export`: the track plus every course with its modules and full manifests. */
-export const labsCatalogExportSchema = z.object({
-  track: labsTrackSchema,
-  courses: z.array(
-    labsCourseSchema.extend({
-      modules: z.array(
-        z.object({
-          slug: z.string().regex(MODULE_SLUG_PATTERN),
-          order: z.number().int().positive(),
-          moduleTitle: z.string(),
-          lab: labsManifestSchema,
-        }),
-      ),
-    }),
-  ),
-});
-
-export type LabsCatalogSummary = z.output<typeof labsCatalogSummarySchema>;
-export type LabsManifest = z.output<typeof labsManifestSchema>;
-export type LabsCatalogExport = z.output<typeof labsCatalogExportSchema>;
-
-/** Every Labs catalog response is wrapped as `{ success: true, data }`. */
-const catalogEnvelope = <T extends z.ZodTypeAny>(data: T) => z.object({ success: z.literal(true), data });
-
 /* ── Timeouts and limits ────────────────────────────────────────────────── */
 
 const HEALTH_TIMEOUT_MS = 3_000;
@@ -198,13 +137,11 @@ const INSTANCE_CONTROL_TIMEOUT_MS = 15_000;
 const INSTANCE_CREATE_TIMEOUT_MS = 30_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 15_000;
 const TIMEOUT_GRACE_MS = 5_000;
-const CATALOG_TIMEOUT_MS = 10_000;
-const CATALOG_EXPORT_TIMEOUT_MS = 30_000;
-const MAX_GUIDE_CHARACTERS = 1_000_000;
+const IMAGES_TIMEOUT_MS = 10_000;
 /** Exit code reported for a command that exceeded its timeout (never a pass). */
 const TIMED_OUT_EXIT_CODE = 124;
 
-type FailureCode = Extract<ErrorCode, 'LAB_ENV_UNREACHABLE' | 'CATALOG_UNAVAILABLE'>;
+type FailureCode = typeof ERROR_CODES.LAB_ENV_UNREACHABLE;
 type LogContext = Record<string, string | number>;
 
 interface RequestOptions {
@@ -218,30 +155,13 @@ interface RequestOptions {
 }
 
 function unavailable(code: FailureCode): AppError {
-  if (code === ERROR_CODES.CATALOG_UNAVAILABLE) {
-    return new AppError('The lab catalog is unavailable. Please try again.', HTTP_STATUS.SERVICE_UNAVAILABLE, [
-      { code },
-    ]);
-  }
   return new AppError('The lab environment is unreachable. Please try again.', HTTP_STATUS.SERVICE_UNAVAILABLE, [
     { code },
   ]);
 }
 
-function catalogLabNotFound(): NotFoundError {
-  return new NotFoundError('Lab not found in the catalog.', [{ code: ERROR_CODES.CATALOG_LAB_NOT_FOUND }]);
-}
-
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
-}
-
-/** Only `CxxMxxLxx` slugs ever reach a catalog path; anything else is a 404 with no request. */
-function assertCatalogSlug(slug: string): string {
-  if (!CATALOG_SLUG_PATTERN.test(slug)) {
-    throw catalogLabNotFound();
-  }
-  return slug;
 }
 
 /** Instance ids are interpolated into paths, so only positive safe integers pass. */
@@ -336,12 +256,14 @@ export class ContainerOrchestrationAdapter {
     const response = await this.fetchResponse('/instances', {
       method: 'POST',
       body: {
-        labId: input.labId,
-        labSlug: input.labSlug,
         instanceId: input.instanceId,
-        ramGb: input.ramGb,
+        image: input.image,
         cpuCores: input.cpuCores,
-        diskGb: input.diskGb,
+        ramMb: input.ramMb,
+        shellUser: input.shellUser,
+        exposedPorts: input.exposedPorts,
+        requiresSysbox: input.requiresSysbox,
+        ttlSeconds: input.ttlSeconds,
       },
       timeoutMs: INSTANCE_CREATE_TIMEOUT_MS,
       failure: ERROR_CODES.LAB_ENV_UNREACHABLE,
@@ -349,6 +271,18 @@ export class ContainerOrchestrationAdapter {
     });
     this.ensureOk(response, ERROR_CODES.LAB_ENV_UNREACHABLE, log);
     return this.parseJson(response, createInstanceSchema, ERROR_CODES.LAB_ENV_UNREACHABLE, log);
+  }
+
+  /** Toolchain images the engine can run (`GET /images`). */
+  async listImages(): Promise<LabEngineImage[]> {
+    const response = await this.fetchResponse('/images', {
+      method: 'GET',
+      timeoutMs: IMAGES_TIMEOUT_MS,
+      failure: ERROR_CODES.LAB_ENV_UNREACHABLE,
+      log: {},
+    });
+    this.ensureOk(response, ERROR_CODES.LAB_ENV_UNREACHABLE, {});
+    return this.parseJson(response, imagesResponseSchema, ERROR_CODES.LAB_ENV_UNREACHABLE, {});
   }
 
   async stopInstance(instanceId: number): Promise<void> {
@@ -441,83 +375,6 @@ export class ContainerOrchestrationAdapter {
     return this.parseJson(response, httpProbeSchema, ERROR_CODES.LAB_ENV_UNREACHABLE, log);
   }
 
-  /** All catalog labs, summaries only (no commands, hints or answers). */
-  async listCatalog(): Promise<LabsCatalogSummary[]> {
-    const response = await this.fetchResponse('/catalog/labs', {
-      method: 'GET',
-      timeoutMs: CATALOG_TIMEOUT_MS,
-      failure: ERROR_CODES.CATALOG_UNAVAILABLE,
-      log: {},
-    });
-    this.ensureOk(response, ERROR_CODES.CATALOG_UNAVAILABLE, {});
-    const body = await this.parseJson(
-      response,
-      catalogEnvelope(z.array(labsCatalogSummarySchema)),
-      ERROR_CODES.CATALOG_UNAVAILABLE,
-      {},
-    );
-    return body.data;
-  }
-
-  /** Full manifest for one lab (secrets included: importer use only). Null on 404. */
-  async getCatalogLab(slug: string): Promise<LabsManifest | null> {
-    const safeSlug = assertCatalogSlug(slug);
-    const log = { slug: safeSlug };
-    const response = await this.fetchResponse(`/catalog/labs/${encodeURIComponent(safeSlug)}`, {
-      method: 'GET',
-      timeoutMs: CATALOG_TIMEOUT_MS,
-      failure: ERROR_CODES.CATALOG_UNAVAILABLE,
-      log,
-    });
-    if (response.status === 404) {
-      return null;
-    }
-    this.ensureOk(response, ERROR_CODES.CATALOG_UNAVAILABLE, log);
-    const body = await this.parseJson(
-      response,
-      catalogEnvelope(labsManifestSchema),
-      ERROR_CODES.CATALOG_UNAVAILABLE,
-      log,
-    );
-    return body.data;
-  }
-
-  /** Walkthrough markdown (`lab-guide.md`), returned verbatim for the frontend to sanitize. Null on 404. */
-  async getCatalogGuide(slug: string): Promise<string | null> {
-    const safeSlug = assertCatalogSlug(slug);
-    const log = { slug: safeSlug };
-    const response = await this.fetchResponse(`/catalog/labs/${encodeURIComponent(safeSlug)}/guide`, {
-      method: 'GET',
-      timeoutMs: CATALOG_TIMEOUT_MS,
-      failure: ERROR_CODES.CATALOG_UNAVAILABLE,
-      log,
-    });
-    if (response.status === 404) {
-      return null;
-    }
-    this.ensureOk(response, ERROR_CODES.CATALOG_UNAVAILABLE, log);
-    const markdown = await this.readText(response, ERROR_CODES.CATALOG_UNAVAILABLE, log);
-    return markdown;
-  }
-
-  /** Whole catalog (track, courses, modules and full manifests) for the importer. */
-  async getCatalogExport(): Promise<LabsCatalogExport> {
-    const response = await this.fetchResponse('/catalog/export', {
-      method: 'GET',
-      timeoutMs: CATALOG_EXPORT_TIMEOUT_MS,
-      failure: ERROR_CODES.CATALOG_UNAVAILABLE,
-      log: {},
-    });
-    this.ensureOk(response, ERROR_CODES.CATALOG_UNAVAILABLE, {});
-    const body = await this.parseJson(
-      response,
-      catalogEnvelope(labsCatalogExportSchema),
-      ERROR_CODES.CATALOG_UNAVAILABLE,
-      {},
-    );
-    return body.data;
-  }
-
   /**
    * Single outbound call. Network errors, redirects and aborts map to the
    * request's failure code (abort rethrown when `rethrowAbort`). Status is
@@ -582,21 +439,6 @@ export class ContainerOrchestrationAdapter {
       throw unavailable(failure);
     }
     return parsed.data as z.output<S>;
-  }
-
-  private async readText(response: Response, failure: FailureCode, log: LogContext): Promise<string> {
-    let text: string;
-    try {
-      text = await response.text();
-    } catch {
-      logger.error({ code: failure, status: response.status, ...log }, 'Lab orchestration body could not be read');
-      throw unavailable(failure);
-    }
-    if (text.length > MAX_GUIDE_CHARACTERS) {
-      logger.error({ code: failure, status: response.status, ...log }, 'Lab orchestration body exceeds the limit');
-      throw unavailable(failure);
-    }
-    return text;
   }
 
   private endpointOrThrow(): string {
