@@ -43,6 +43,13 @@
       "when": 1793646710680,
       "tag": "0005_chaos",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1796485188882,
+      "tag": "0006_lab_media",
+      "breakpoints": true
     }
   ]
 }
