@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, gt, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, gt, isNull, like, lt, or, sql } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import {
   academyCourses,
@@ -93,6 +93,12 @@ export interface InvoiceRow {
   dueDate: Date | null;
   paidAt: Date | null;
   createdAt: Date;
+}
+
+export interface OrganizationSummaryRow {
+  organizationId: number;
+  name: string;
+  billingEmail: string | null;
 }
 
 export interface CouponRow {
@@ -891,8 +897,27 @@ export class BillingRepository {
     return rows[0] ?? null;
   }
 
-  /** Org affiliation from `user_settings.org_id` (F3 §06 adaptation). */
+  /**
+   * Resolves the user's active organization the same way the orgs feature
+   * does (`OrgScopeRepository.getOrgId`): `organization_memberships` is the
+   * authority (primary first, then oldest), and the legacy
+   * `user_settings.org_id` pointer is the fallback for pre-backfill rows.
+   */
   async getOrgId(userId: number): Promise<number | null> {
+    const membership = await db
+      .select({ organizationId: organizationMemberships.organizationId })
+      .from(organizationMemberships)
+      .where(
+        and(
+          eq(organizationMemberships.userId, userId),
+          eq(organizationMemberships.status, 'active'),
+        ),
+      )
+      .orderBy(desc(organizationMemberships.isPrimary), asc(organizationMemberships.joinedAt))
+      .limit(1);
+    if (membership.length > 0) {
+      return membership[0].organizationId;
+    }
     const rows = await db
       .select({ settingValue: userSettings.settingValue })
       .from(userSettings)
@@ -934,6 +959,117 @@ export class BillingRepository {
       ...membershipRows.map((row) => row.userId),
       ...legacyRows.map((row) => row.userId),
     ]).size;
+  }
+
+  /**
+   * The caller's org role inside `orgId` from `organization_memberships`, or
+   * null when no active membership row exists (pre-backfill accounts).
+   */
+  async getActiveMembershipRole(
+    userId: number,
+    orgId: number,
+  ): Promise<'org_admin' | 'professor' | 'org_student' | null> {
+    const rows = await db
+      .select({ role: organizationMemberships.role })
+      .from(organizationMemberships)
+      .where(
+        and(
+          eq(organizationMemberships.userId, userId),
+          eq(organizationMemberships.organizationId, orgId),
+          eq(organizationMemberships.status, 'active'),
+        ),
+      )
+      .limit(1);
+    return rows[0]?.role ?? null;
+  }
+
+  /** Organization identity for billing views (id, name, billing contact). */
+  async getOrganizationSummary(orgId: number): Promise<OrganizationSummaryRow | null> {
+    const rows = await db
+      .select({
+        organizationId: organizations.organizationId,
+        name: organizations.name,
+        billingEmail: organizations.billingEmail,
+      })
+      .from(organizations)
+      .where(eq(organizations.organizationId, orgId))
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  /**
+   * Org order history: orders tied to a subscription held by the org
+   * (`orders.subscription_id -> subscriptions.organization_id`). Members'
+   * personal purchases are never included.
+   */
+  async listOrdersByOrganization(
+    orgId: number,
+    page: number,
+    limit: number,
+  ): Promise<{ rows: OrderInvoiceRow[]; total: number }> {
+    const [rows, totalRows] = await Promise.all([
+      db
+        .select({
+          orderId: orders.orderId,
+          userId: orders.userId,
+          subscriptionId: orders.subscriptionId,
+          orderNumber: orders.orderNumber,
+          totalAmount: orders.totalAmount,
+          discountAmount: orders.discountAmount,
+          taxAmount: orders.taxAmount,
+          finalAmount: orders.finalAmount,
+          currency: orders.currency,
+          status: orders.status,
+          paymentMethodId: orders.paymentMethodId,
+          stripePaymentIntentId: orders.stripePaymentIntentId,
+          paidAt: orders.paidAt,
+          createdAt: orders.createdAt,
+          invoiceId: invoices.invoiceId,
+          invoiceNumber: invoices.invoiceNumber,
+        })
+        .from(orders)
+        .innerJoin(subscriptions, eq(subscriptions.subscriptionId, orders.subscriptionId))
+        .leftJoin(invoices, eq(invoices.orderId, orders.orderId))
+        .where(eq(subscriptions.organizationId, orgId))
+        .orderBy(desc(orders.createdAt))
+        .limit(limit)
+        .offset((page - 1) * limit),
+      db
+        .select({ count: count() })
+        .from(orders)
+        .innerJoin(subscriptions, eq(subscriptions.subscriptionId, orders.subscriptionId))
+        .where(eq(subscriptions.organizationId, orgId)),
+    ]);
+    return { rows, total: totalRows[0]?.count ?? 0 };
+  }
+
+  /** Invoice scoped to an org through `invoices -> orders -> subscriptions`. */
+  async findInvoiceOwnedByOrganization(invoiceId: number, orgId: number): Promise<InvoiceRow | null> {
+    const rows = await db
+      .select({
+        invoiceId: invoices.invoiceId,
+        orderId: invoices.orderId,
+        invoiceNumber: invoices.invoiceNumber,
+        invoiceUrl: invoices.invoiceUrl,
+        dueDate: invoices.dueDate,
+        paidAt: invoices.paidAt,
+        createdAt: invoices.createdAt,
+      })
+      .from(invoices)
+      .innerJoin(orders, eq(orders.orderId, invoices.orderId))
+      .innerJoin(subscriptions, eq(subscriptions.subscriptionId, orders.subscriptionId))
+      .where(and(eq(invoices.invoiceId, invoiceId), eq(subscriptions.organizationId, orgId)))
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  /** True when the user has at least one active stored payment method. */
+  async hasActivePaymentMethod(userId: number): Promise<boolean> {
+    const rows = await db
+      .select({ count: count() })
+      .from(paymentMethods)
+      .where(and(eq(paymentMethods.userId, userId), eq(paymentMethods.isActive, true)));
+    return (rows[0]?.count ?? 0) > 0;
   }
 
   /** Org seat allowance from `system_settings` (plan_seats_{plan_type}). */
