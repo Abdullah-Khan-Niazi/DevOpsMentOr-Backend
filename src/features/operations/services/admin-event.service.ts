@@ -2,9 +2,13 @@ import { AUDIT_ACTIONS } from '../../../shared/constants';
 import { NotFoundError } from '../../../shared/errors';
 import type {
   AdminEventDto,
+  AdminEventListDto,
   EventAttendeeDto,
 } from '../dto/operations.dto';
-import type { IOperationsRepository } from '../repositories/operations.repository';
+import type {
+  AdminEventFilter,
+  IOperationsRepository,
+} from '../repositories/operations.repository';
 import { operationsRepository } from '../repositories/operations.repository';
 import type { AuditLogService } from '../../../features/admin/services/audit-log.service';
 import { auditLogService } from '../../../features/admin/services/audit-log.service';
@@ -29,6 +33,10 @@ export interface AdminEventServiceDeps {
     | 'listAttendees'
     | 'countAttendees'
     | 'countRegistrationsByStatus'
+    | 'listAdminEvents'
+    | 'countAdminEvents'
+    | 'countRegistrationsByEventIds'
+    | 'deleteEvent'
   >;
   audit: Pick<AuditLogService, 'record'>;
 }
@@ -39,6 +47,56 @@ function defaultDeps(): AdminEventServiceDeps {
 
 export class AdminEventService {
   constructor(private readonly deps: AdminEventServiceDeps = defaultDeps()) {}
+
+  /** `GET /admin/events`: every event (cancelled included) with registration counts. */
+  async list(filter: AdminEventFilter, page: number, pageSize: number): Promise<AdminEventListDto> {
+    const [rows, total] = await Promise.all([
+      this.deps.repo.listAdminEvents(filter, (page - 1) * pageSize, pageSize),
+      this.deps.repo.countAdminEvents(filter),
+    ]);
+
+    const counts = new Map<number, { registered: number; waitlisted: number }>();
+    const grouped = await this.deps.repo.countRegistrationsByEventIds(rows.map((row) => row.eventId));
+    for (const row of grouped) {
+      const entry = counts.get(row.eventId) ?? { registered: 0, waitlisted: 0 };
+      if (row.status === 'registered' || row.status === 'attended') {
+        entry.registered += row.value;
+      } else if (row.status === 'waitlisted') {
+        entry.waitlisted += row.value;
+      }
+      counts.set(row.eventId, entry);
+    }
+
+    return {
+      data: rows.map((row) =>
+        this.toDto(row, row.createdBy, counts.get(row.eventId) ?? { registered: 0, waitlisted: 0 }),
+      ),
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    };
+  }
+
+  /** `DELETE /admin/events/:id`: removes the event and (by cascade) its registrations. */
+  async remove(actor: AdminActor, eventId: number): Promise<void> {
+    const existing = await this.deps.repo.findEventById(eventId);
+    if (!existing) {
+      throw new NotFoundError('Event not found.');
+    }
+
+    await this.deps.repo.deleteEvent(eventId);
+
+    await this.deps.audit.record({
+      adminUserId: actor.userId,
+      action: AUDIT_ACTIONS.DELETE_EVENT,
+      targetType: 'event',
+      targetId: eventId,
+      changes: { title: existing.title, startTime: existing.startTime.toISOString() },
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+    });
+  }
 
   /** OPS-24: create an event. */
   async create(
