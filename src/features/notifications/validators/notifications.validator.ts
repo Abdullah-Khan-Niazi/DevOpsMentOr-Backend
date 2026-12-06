@@ -77,6 +77,17 @@ export const updateAnnouncementSchema = z
   .strip();
 
 /** OPS-23: `PATCH /api/admin/announcements/:id/publish` route param. */
+/**
+ * Admin announcement list. Without `page` the endpoint keeps its legacy full-array response;
+ * with it the response is `{ data, page, pageSize, total, totalPages }`.
+ */
+export const adminAnnouncementListQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).optional(),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  })
+  .strip();
+
 export const adminAnnouncementIdParamSchema = z
   .object({ id: z.coerce.number().int().positive() })
   .strip();
