@@ -47,6 +47,15 @@ export interface AdminEventDto {
   updatedAt: string;
 }
 
+/** `GET /admin/events`: one page of admin event rows. */
+export interface AdminEventListDto {
+  data: AdminEventDto[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
 /** OPS-26: attendee row. */
 export interface EventAttendeeDto {
   registrationId: number;
