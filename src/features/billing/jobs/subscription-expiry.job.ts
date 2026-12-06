@@ -1,5 +1,6 @@
 import { env } from '../../../app/config';
 import { logger } from '../../../shared/logger';
+import { jobRunRecorder, OBS_JOB_NAMES } from '../../../shared/observability';
 import { notificationService } from '../../notifications';
 import type { BillingRepository } from '../repositories/billing.repository';
 import { billingRepository } from '../repositories/billing.repository';
@@ -40,6 +41,7 @@ export class SubscriptionExpiryJob {
       });
     }, this.deps.intervalHours * 60 * 60 * 1000);
     this.timer.unref();
+    jobRunRecorder.schedule(OBS_JOB_NAMES.SUBSCRIPTION_EXPIRY, this.deps.intervalHours * 60 * 60 * 1000);
     logger.info(`Subscription expiry job started (interval: ${this.deps.intervalHours}h)`);
   }
 
@@ -50,8 +52,16 @@ export class SubscriptionExpiryJob {
     }
   }
 
-  /** One sweep; exposed for tests. */
-  async run(): Promise<number> {
+  /** One sweep (recorded for the observability dashboard); exposed for tests. */
+  run(): Promise<number> {
+    return jobRunRecorder.track(
+      OBS_JOB_NAMES.SUBSCRIPTION_EXPIRY,
+      this.deps.intervalHours * 60 * 60 * 1000,
+      () => this.sweep(),
+    );
+  }
+
+  private async sweep(): Promise<number> {
     const now = new Date();
     const expired = await this.deps.repo.listExpiredNonRenewing(now);
     for (const subscription of expired) {
