@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import { sendSuccess } from '../../../shared/utils';
 import type { AdminActor, AdminEventService } from '../services/admin-event.service';
 import { adminEventService } from '../services/admin-event.service';
+import type { AdminEventFilter } from '../repositories/operations.repository';
 
 /** F8 §07 admin event HTTP handlers (OPS-24..26). */
 export class AdminEventController {
@@ -15,21 +16,50 @@ export class AdminEventController {
     };
   }
 
+  /** `GET /admin/events`: paginated list with type, time and status filters. */
+  async list(req: Request, res: Response): Promise<Response> {
+    const query = req.query as unknown as {
+      page: number;
+      pageSize: number;
+      eventType?: AdminEventFilter['eventType'];
+      when: AdminEventFilter['when'];
+      status?: 'active' | 'cancelled';
+      search?: string;
+    };
+    const result = await this.service.list(
+      {
+        eventType: query.eventType,
+        when: query.when,
+        search: query.search || undefined,
+        isActive: query.status === undefined ? undefined : query.status === 'active',
+      },
+      query.page,
+      query.pageSize,
+    );
+    return sendSuccess(res, result, 'Events retrieved successfully.');
+  }
+
+  /** `DELETE /admin/events/:id`. */
+  async remove(req: Request, res: Response): Promise<Response> {
+    await this.service.remove(this.actor(req), Number(req.params.eventId));
+    return sendSuccess(res, null, 'Event deleted successfully.');
+  }
+
   /** OPS-24: create an event. */
   async create(req: Request, res: Response): Promise<Response> {
     const body = req.body as {
       title: string;
-      description?: string;
-      location?: string;
+      description?: string | null;
+      location?: string | null;
       eventType: 'webinar' | 'workshop' | 'competition' | 'conference' | 'meetup';
       startTime: string;
-      endTime?: string;
-      timezone?: string;
+      endTime?: string | null;
+      timezone?: string | null;
       maxAttendees?: number;
       isFree?: boolean;
       price?: number;
-      registrationDeadline?: string;
-      bannerUrl?: string;
+      registrationDeadline?: string | null;
+      bannerUrl?: string | null;
       isActive?: boolean;
     };
     const event = await this.service.create(this.actor(req), {
