@@ -1,7 +1,7 @@
 import { AUDIT_ACTIONS } from '../../../shared/constants';
 import { NotFoundError } from '../../../shared/errors';
 import { logger } from '../../../shared/logger';
-import type { AdminAnnouncementDto } from '../dto/notifications.dto';
+import type { AdminAnnouncementDto, AdminAnnouncementPageDto } from '../dto/notifications.dto';
 import type { INotificationsRepository } from '../repositories/notifications.repository';
 import { notificationsRepository } from '../repositories/notifications.repository';
 import type { AuditLogService } from '../../../features/admin/services/audit-log.service';
@@ -25,7 +25,11 @@ export interface AdminActor {
 export interface AdminAnnouncementServiceDeps {
   repo: Pick<
     INotificationsRepository,
-    'insertAnnouncement' | 'findAnnouncement' | 'updateAnnouncement' | 'listAnnouncements'
+    | 'insertAnnouncement'
+    | 'findAnnouncement'
+    | 'updateAnnouncement'
+    | 'listAnnouncements'
+    | 'listAnnouncementsPage'
   >;
   audit: Pick<AuditLogService, 'record'>;
   email: Pick<EmailAdapter, 'dispatch'>;
@@ -178,6 +182,21 @@ export class AdminAnnouncementService {
   async list(): Promise<AdminAnnouncementDto[]> {
     const rows = await this.deps.repo.listAnnouncements();
     return rows.map(toDto);
+  }
+
+  /** Paged admin listing, newest first. */
+  async listPage(page: number, pageSize: number): Promise<AdminAnnouncementPageDto> {
+    const { rows, total } = await this.deps.repo.listAnnouncementsPage(
+      pageSize,
+      (page - 1) * pageSize,
+    );
+    return {
+      data: rows.map(toDto),
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    };
   }
 }
 
