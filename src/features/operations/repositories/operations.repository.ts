@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, like, lt, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import {
   downloads,
@@ -79,11 +79,29 @@ export interface EmailTemplateRow {
   createdAt: Date;
 }
 
+/** Admin event list filter (`GET /admin/events`). */
+export interface AdminEventFilter {
+  eventType?: EventRow['eventType'];
+  when: 'upcoming' | 'past' | 'all';
+  search?: string;
+  isActive?: boolean;
+}
+
 export interface IOperationsRepository {
   // events
   listEvents(skip: number, take: number, upcomingOnly: boolean): Promise<EventRow[]>;
   countEvents(upcomingOnly: boolean): Promise<number>;
   findEventById(eventId: number): Promise<EventRow | undefined>;
+  listAdminEvents(filter: AdminEventFilter, skip: number, take: number): Promise<EventRow[]>;
+  countAdminEvents(filter: AdminEventFilter): Promise<number>;
+  countRegistrationsByEventIds(eventIds: number[]): Promise<
+    Array<{
+      eventId: number;
+      status: 'registered' | 'attended' | 'cancelled' | 'waitlisted';
+      value: number;
+    }>
+  >;
+  deleteEvent(eventId: number): Promise<void>;
   countActiveRegistrations(eventId: number): Promise<number>;
   findRegistration(eventId: number, userId: number): Promise<RegistrationRow | undefined>;
   insertRegistration(
@@ -175,6 +193,59 @@ export class OperationsRepository implements IOperationsRepository {
       .where(eq(events.eventId, eventId))
       .limit(1);
     return rows[0];
+  }
+
+  private adminEventWhere(filter: AdminEventFilter): SQL | undefined {
+    return and(
+      filter.eventType ? eq(events.eventType, filter.eventType) : undefined,
+      filter.when === 'upcoming' ? gte(events.startTime, sql`NOW()`) : undefined,
+      filter.when === 'past' ? lt(events.startTime, sql`NOW()`) : undefined,
+      filter.search ? like(events.title, `%${filter.search}%`) : undefined,
+      filter.isActive !== undefined ? eq(events.isActive, filter.isActive) : undefined,
+    );
+  }
+
+  async listAdminEvents(filter: AdminEventFilter, skip: number, take: number): Promise<EventRow[]> {
+    return db
+      .select()
+      .from(events)
+      .where(this.adminEventWhere(filter))
+      // Upcoming reads soonest first; past and all read newest first.
+      .orderBy(filter.when === 'upcoming' ? asc(events.startTime) : desc(events.startTime))
+      .limit(take)
+      .offset(skip);
+  }
+
+  async countAdminEvents(filter: AdminEventFilter): Promise<number> {
+    const rows = await db
+      .select({ value: count() })
+      .from(events)
+      .where(this.adminEventWhere(filter));
+    return rows[0]?.value ?? 0;
+  }
+
+  async countRegistrationsByEventIds(eventIds: number[]): Promise<
+    Array<{
+      eventId: number;
+      status: 'registered' | 'attended' | 'cancelled' | 'waitlisted';
+      value: number;
+    }>
+  > {
+    if (eventIds.length === 0) return [];
+    return db
+      .select({
+        eventId: eventRegistrations.eventId,
+        status: eventRegistrations.status,
+        value: count(),
+      })
+      .from(eventRegistrations)
+      .where(inArray(eventRegistrations.eventId, eventIds))
+      .groupBy(eventRegistrations.eventId, eventRegistrations.status);
+  }
+
+  /** Registrations go with the event (`ON DELETE CASCADE`). */
+  async deleteEvent(eventId: number): Promise<void> {
+    await db.delete(events).where(eq(events.eventId, eventId));
   }
 
   async countActiveRegistrations(eventId: number): Promise<number> {
