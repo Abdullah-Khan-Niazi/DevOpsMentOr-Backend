@@ -223,3 +223,34 @@ export interface AdminOrderRowDto {
   paidAt: string | null;
   createdAt: string;
 }
+/** Org subscription state as shown to org admins (BIL-23). */
+export interface OrgBillingPlanDto {
+  subscriptionId: number;
+  planName: string;
+  planType: PlanType;
+  /** `canceling`: cancelled or not auto-renewing, access runs until `endDate`. */
+  status: 'active' | 'canceling';
+  startDate: string;
+  endDate: string | null;
+  /** Next renewal date; null when the plan will not renew. */
+  renewsAt: string | null;
+  cancelAtPeriodEnd: boolean;
+}
+
+/** BIL-23: GET /billing/org/overview, scoped to the caller's organization. */
+export interface OrgBillingOverviewDto {
+  organization: { id: number; name: string; billingEmail: string | null };
+  plan: OrgBillingPlanDto | null;
+  seats: { limit: number; used: number; available: number };
+  invoices: { items: OrderDto[]; total: number; page: number; pageSize: number };
+  /** The org subscription's purchaser has an active stored payment method. */
+  paymentMethodOnFile: boolean;
+  /** The Stripe Customer Portal (BIL-14) can manage this org plan for the caller. */
+  portalAvailable: boolean;
+}
+
+/** Organization affiliation attached to BIL-03 for org members. */
+export interface CurrentSubscriptionOrganizationDto {
+  id: number;
+  name: string;
+}
