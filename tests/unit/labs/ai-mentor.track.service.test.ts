@@ -42,11 +42,11 @@ vi.mock('../../../src/app/cache/redis', () => {
 import { redisClient } from '../../../src/app/cache/redis';
 
 const mentorSpec = {
-  version: 2,
+  version: 3,
   mode: 'guided',
-  scenario: { intro: 'The web tier is down.', setup: ['echo secret-scenario-setup'] },
+  scenario: { intro: 'The web tier is down.', setup: ['echo secret-scenario-setup'], verifyBrokenFirst: false },
   completionBonus: 50,
-  steps: [
+  tasks: [{ id: 't1', title: 'Triage', instructions: '', steps: [
     {
       id: 's1', title: 'Inspect containers', instructions: 'List the running containers.', kind: 'task',
       setup: ['echo secret-step-setup'],
@@ -58,7 +58,7 @@ const mentorSpec = {
       answer: { accepted: ['secret-answer'], normalize: 'trim_lower' },
       hints: [], points: 10, hintCost: 5, wrongPenalty: 2, guessPenalty: 5,
     },
-  ],
+  ] }],
 };
 
 function makeMentorDeps(overrides: Partial<Record<keyof AiMentorServiceDeps, unknown>> = {}) {

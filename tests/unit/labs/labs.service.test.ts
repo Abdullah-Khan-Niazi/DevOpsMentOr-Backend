@@ -3,6 +3,11 @@ import { ConflictError, ForbiddenError, NotFoundError } from '../../../src/share
 import { LabService, type LabServiceDeps } from '../../../src/features/labs/services/LabService';
 import { VpnService, type VpnServiceDeps } from '../../../src/features/labs/services/VpnService';
 
+vi.mock('../../../src/features/content', () => ({
+  contentResourceService: { resolveLabResources: vi.fn(async () => ({ deck: null, hasWalkthrough: false })) },
+  deleteResourcesForOwner: vi.fn(),
+}));
+
 type Mocked<T> = { [K in keyof T]: ReturnType<typeof vi.fn> };
 
 function labRow(overrides: Record<string, unknown> = {}) {
@@ -20,8 +25,30 @@ function labRow(overrides: Record<string, unknown> = {}) {
     isPremium: false,
     estimatedHours: 4,
     networkDiagramUrl: null,
+    imageId: 5,
+    imageName: 'docker',
+    imageIsActive: true,
+    cpuCores: null,
+    ramMb: null,
+    hasWalkthrough: false,
     createdAt: new Date('2026-01-01T00:00:00Z'),
     updatedAt: new Date('2026-01-01T00:00:00Z'),
+    ...overrides,
+  };
+}
+
+function imageRow(overrides: Record<string, unknown> = {}) {
+  return {
+    imageId: 5,
+    name: 'docker',
+    reference: 'devopsmentor/tc-docker:1',
+    toolchain: 'docker',
+    shellUser: 'root' as const,
+    exposedPorts: [{ port: 8080, label: 'App' }],
+    requiresSysbox: true,
+    defaultCpu: 2,
+    defaultRamMb: 2048,
+    isActive: true,
     ...overrides,
   };
 }
@@ -33,6 +60,8 @@ function instanceRow(overrides: Record<string, unknown> = {}) {
     vpnId: 1,
     labId: 1,
     labType: 'pro_lab' as const,
+    imageId: null,
+    quizAttemptId: null,
     hostname: 'box-42.example.com',
     assignedIp: '10.0.0.42',
     sshPort: 22,
@@ -76,6 +105,7 @@ function makeRepo(): Mocked<LabServiceDeps['repo']> {
     findLabById: vi.fn(async () => labRow()),
     findLabBySlug: vi.fn(async () => null),
     findProLabByLabId: vi.fn(async () => null),
+    findImageById: vi.fn(async () => imageRow()),
     findSherlockByLabId: vi.fn(async () => null),
     findActiveInstanceForUser: vi.fn(async () => null),
     findAnyActiveInstanceForUser: vi.fn(async () => null),
@@ -84,7 +114,6 @@ function makeRepo(): Mocked<LabServiceDeps['repo']> {
     insertActivity: vi.fn(async () => undefined),
     updateInstanceStatus: vi.fn(async () => undefined),
     updateInstanceExpiry: vi.fn(async () => undefined),
-    updateInstanceEndpoint: vi.fn(async () => undefined),
     hasLabCompletionEvent: vi.fn(async () => false),
     getPointsMultiplier: vi.fn(async () => 1),
   };
@@ -110,10 +139,9 @@ function makeService(overrides: Partial<Record<keyof LabServiceDeps, unknown>> =
     checkHealth: vi.fn(async () => ({ available: true })),
     assertReachable: vi.fn(async () => undefined),
     createInstance: vi.fn(async () => ({
-      hostname: 'box-42.example.com',
-      assignedIp: '10.0.0.42',
-      sshPort: 22,
-      terminalWsUrl: 'wss://terminal.example.com/42',
+      terminalUrl: 'https://proxy.example.com/i/tok/terminal/',
+      services: [{ port: 8080, label: 'App', url: 'https://proxy.example.com/i/tok/svc/8080/' }],
+      expiresAt: null,
     })),
     stopInstance: vi.fn(async () => undefined),
     terminateInstance: vi.fn(async () => undefined),
@@ -137,7 +165,9 @@ function makeService(overrides: Partial<Record<keyof LabServiceDeps, unknown>> =
   }) as Mocked<LabServiceDeps['award']>;
   const check = (overrides.check ?? {
     runSetup: vi.fn(async () => undefined),
+    findPassingChecks: vi.fn(async () => []),
   }) as Mocked<LabServiceDeps['check']>;
+  const resources = { resolveLabResources: vi.fn(async () => ({ deck: null, hasWalkthrough: true })) };
   const service = new LabService({
     repo,
     orchestration,
@@ -145,10 +175,11 @@ function makeService(overrides: Partial<Record<keyof LabServiceDeps, unknown>> =
     vpn,
     award,
     check,
+    resources,
     maxExtensions: 3,
     extendMinutes: 60,
   });
-  return { service, repo, orchestration, entitlement, vpn, award, check, tx };
+  return { service, repo, orchestration, entitlement, vpn, award, check, resources, tx };
 }
 
 describe('LabService', () => {
@@ -158,20 +189,30 @@ describe('LabService', () => {
 
   describe('getLabDetail (D21 allowlist)', () => {
     const spec = {
-      version: 2,
+      version: 3,
       mode: 'guided',
       scenario: { intro: 'Fix the box.', setup: ['echo secret-setup'] },
       completionBonus: 50,
-      steps: [
+      tasks: [
         {
-          id: 's1', title: 'Find it', instructions: 'Look around.', kind: 'task', setup: [],
-          check: { type: 'command', command: 'echo secret-check', expect: { mode: 'exitCode', value: 0 }, timeoutMs: 15000 },
-          hints: [{ id: 'h1', text: 'secret-hint' }], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+          id: 't1', title: 'Investigate', instructions: 'Task text.',
+          steps: [
+            {
+              id: 's1', title: 'Find it', instructions: 'Look around.', kind: 'task', setup: [],
+              check: { type: 'command', command: 'echo secret-check', expect: { mode: 'exitCode', value: 0 }, timeoutMs: 15000 },
+              hints: [{ id: 'h1', text: 'secret-hint' }], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+            },
+          ],
         },
         {
-          id: 's2', title: 'Name it', instructions: 'Which one?', kind: 'question', setup: [],
-          answer: { accepted: ['secret-answer'], normalize: 'trim_lower' },
-          hints: [], points: 10, hintCost: 5, wrongPenalty: 2, guessPenalty: 5,
+          id: 't2', title: 'Report', instructions: '',
+          steps: [
+            {
+              id: 's2', title: 'Name it', instructions: 'Which one?', kind: 'question', setup: [],
+              answer: { accepted: ['secret-answer'], normalize: 'trim_lower' },
+              hints: [], points: 10, hintCost: 5, wrongPenalty: 2, guessPenalty: 5,
+            },
+          ],
         },
       ],
     };
@@ -193,15 +234,20 @@ describe('LabService', () => {
         // round(25*1.5)=38, round(10*1.5)=15, round(50*1.5)=75
         pointsAvailable: 38 + 15 + 75,
         steps: [
-          { stepId: 's1', position: 1, title: 'Find it', kind: 'task', points: 38 },
-          { stepId: 's2', position: 2, title: 'Name it', kind: 'question', points: 15 },
+          { stepId: 's1', taskId: 't1', position: 1, title: 'Find it', kind: 'task', points: 38 },
+          { stepId: 's2', taskId: 't2', position: 2, title: 'Name it', kind: 'question', points: 15 },
         ],
+        tasks: [
+          { id: 't1', title: 'Investigate', instructions: 'Task text.', stepIds: ['s1'] },
+          { id: 't2', title: 'Report', instructions: '', stepIds: ['s2'] },
+        ],
+        resources: { deck: null, hasWalkthrough: true },
       });
       expect(detail).not.toHaveProperty('proLab');
       expect(JSON.stringify(detail)).not.toMatch(/secret-/);
     });
 
-    it('exposes no steps for an anonymous viewer of a lab without a v2 spec', async () => {
+    it('exposes no steps for an anonymous viewer of a lab without a valid spec', async () => {
       const repo = makeRepo();
       repo.findProLabByLabId.mockResolvedValue({ proLabId: 1, labId: 1, flagValues: { cp1: 'group-1' } } as never);
       const { service } = makeService({ repo });
@@ -216,17 +262,27 @@ describe('LabService', () => {
 
   describe('provisionInstance', () => {
     const readySpec = {
-      version: 2,
+      version: 3,
       mode: 'guided',
       scenario: { intro: '', setup: ['echo scenario-setup'] },
       completionBonus: 50,
-      steps: [
+      tasks: [
         {
-          id: 's1', title: 'Find it', instructions: 'Look around.', kind: 'task', setup: [],
-          check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 }, timeoutMs: 15000 },
-          hints: [], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+          id: 't1', title: 'Only task', instructions: '',
+          steps: [
+            {
+              id: 's1', title: 'Find it', instructions: 'Look around.', kind: 'task', setup: [],
+              check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 }, timeoutMs: 15000 },
+              hints: [], points: 25, hintCost: 5, wrongPenalty: 0, guessPenalty: 0,
+            },
+          ],
         },
       ],
+    };
+    const brokenSpec = {
+      ...readySpec,
+      mode: 'break_fix',
+      scenario: { ...readySpec.scenario, verifyBrokenFirst: true },
     };
     function readyRepo() {
       const repo = makeRepo();
@@ -258,7 +314,7 @@ describe('LabService', () => {
       expect(orchestration.createInstance).not.toHaveBeenCalled();
     });
 
-    it('refuses a lab without a v2 spec with 409 LAB_NOT_READY (learners)', async () => {
+    it('refuses a lab without a valid spec with 409 LAB_NOT_READY (learners)', async () => {
       const { service, repo } = makeService();
       await expect(service.provisionInstance(7, 1, null)).rejects.toMatchObject({
         statusCode: 409,
@@ -267,7 +323,7 @@ describe('LabService', () => {
       expect(repo.insertInstance).not.toHaveBeenCalled();
     });
 
-    it('provisions a running instance by lab slug, never generates a root password, writes LAB_STARTED', async () => {
+    it('provisions a running instance from the lab image, never generates a root password, writes LAB_STARTED', async () => {
       const { service, repo, orchestration, vpn, check, tx } = makeService({ repo: readyRepo() });
       const result = await service.provisionInstance(7, 1, 'US');
 
@@ -286,9 +342,16 @@ describe('LabService', () => {
         tx,
       );
       expect(check.runSetup).toHaveBeenCalledWith(42, ['echo scenario-setup']);
-      expect(orchestration.createInstance).toHaveBeenCalledWith(
-        expect.objectContaining({ labId: 1, labSlug: 'docker-deep-dive', instanceId: 42 }),
-      );
+      expect(orchestration.createInstance).toHaveBeenCalledWith({
+        instanceId: 42,
+        image: 'devopsmentor/tc-docker:1',
+        cpuCores: 2,
+        ramMb: 2048,
+        shellUser: 'root',
+        exposedPorts: [{ port: 8080, label: 'App' }],
+        requiresSysbox: true,
+        ttlSeconds: 4 * 3600,
+      });
       expect(orchestration.createInstance.mock.calls[0][0]).not.toHaveProperty('rootPassword');
       expect(repo.updateInstanceStatus).toHaveBeenCalledWith(42, 'running');
       expect(vpn.ensureAssignmentForProvision).toHaveBeenCalledWith(7, 'US');
@@ -298,13 +361,86 @@ describe('LabService', () => {
           labId: 1,
           labSlug: 'docker-deep-dive',
           status: 'running',
+          terminalWsUrl: 'https://proxy.example.com/i/tok/terminal/',
+          services: [{ port: 8080, label: 'App', url: 'https://proxy.example.com/i/tok/svc/8080/' }],
           vpnAssignment: { ovpnConfigUrl: null },
         }),
       );
       expect(result).not.toHaveProperty('rootPassword');
     });
 
-    it('lets admins provision an inactive lab without a v2 spec (allowInactive)', async () => {
+    it('applies lab cpu/ram overrides over the image defaults and clamps the ttl to the engine bounds', async () => {
+      const repo = readyRepo();
+      repo.findLabById.mockResolvedValue(labRow({ cpuCores: 4, ramMb: 99999 }) as never);
+      const entitlement = {
+        assertLabAccess: vi.fn(async () => undefined),
+        getLabTtlHours: vi.fn(async () => 100),
+        getExtensionLimit: vi.fn(async () => 3),
+      };
+      const { service, orchestration } = makeService({ repo, entitlement });
+      await service.provisionInstance(7, 1, null);
+      expect(orchestration.createInstance).toHaveBeenCalledWith(
+        expect.objectContaining({ cpuCores: 4, ramMb: 16384, ttlSeconds: 43200 }),
+      );
+      expect(repo.insertInstance).toHaveBeenCalledWith(
+        expect.objectContaining({ cpuCores: 4, ramGb: 16 }),
+        expect.anything(),
+      );
+    });
+
+    it('refuses a lab whose image is missing or inactive with 409 LAB_NOT_READY', async () => {
+      for (const row of [labRow({ imageId: null, imageName: null, imageIsActive: null }), labRow({ imageIsActive: false })]) {
+        const repo = readyRepo();
+        repo.findLabById.mockResolvedValue(row as never);
+        const { service, orchestration } = makeService({ repo });
+        await expect(service.provisionInstance(7, 1, null)).rejects.toMatchObject({ errors: [{ code: 'LAB_NOT_READY' }] });
+        expect(orchestration.createInstance).not.toHaveBeenCalled();
+      }
+    });
+
+    describe('verifyBrokenFirst', () => {
+      function brokenRepo() {
+        const repo = makeRepo();
+        repo.findProLabByLabId.mockResolvedValue({ proLabId: 1, labId: 1, flagValues: brokenSpec } as never);
+        return repo;
+      }
+
+      it('runs scenario setup, then verifies every task check before marking the instance running', async () => {
+        const { service, repo, check } = makeService({ repo: brokenRepo() });
+        await service.provisionInstance(7, 1, null);
+        expect(check.findPassingChecks).toHaveBeenCalledWith(42, expect.arrayContaining([expect.objectContaining({ id: 's1', taskId: 't1' })]));
+        expect(check.runSetup.mock.invocationCallOrder[0]).toBeLessThan(check.findPassingChecks.mock.invocationCallOrder[0]);
+        expect(repo.updateInstanceStatus).toHaveBeenCalledWith(42, 'running');
+      });
+
+      it('fails with 409 LAB_MISCONFIGURED and tears the instance down when a check already passes', async () => {
+        const check = {
+          runSetup: vi.fn(async () => undefined),
+          findPassingChecks: vi.fn(async () => ['s1']),
+        };
+        const { service, repo, orchestration, vpn } = makeService({ repo: brokenRepo(), check });
+        await expect(service.provisionInstance(7, 1, null)).rejects.toMatchObject({
+          statusCode: 409,
+          errors: [{ code: 'LAB_MISCONFIGURED' }],
+        });
+        expect(repo.updateInstanceStatus).not.toHaveBeenCalledWith(42, 'running');
+        expect(repo.updateInstanceStatus).toHaveBeenCalledWith(42, 'error');
+        expect(orchestration.terminateInstance).toHaveBeenCalledWith(42);
+        expect(vpn.releaseAssignmentForUser).toHaveBeenCalledWith(7);
+      });
+
+      it('is skipped for guided labs and for admin test runs (allowInactive)', async () => {
+        const guided = makeService({ repo: readyRepo() });
+        await guided.service.provisionInstance(7, 1, null);
+        expect(guided.check.findPassingChecks).not.toHaveBeenCalled();
+
+        const admin = makeService({ repo: brokenRepo() });
+        await admin.service.provisionInstance(7, 1, null, { allowInactive: true });
+        expect(admin.check.findPassingChecks).not.toHaveBeenCalled();
+      });
+    });
+
+    it('lets admins provision an inactive lab without a valid spec (allowInactive)', async () => {
       const repo = makeRepo();
       repo.findLabById.mockResolvedValue(labRow({ isActive: false }) as never);
       const { service, check } = makeService({ repo });
@@ -395,7 +531,7 @@ describe('LabService', () => {
       const repo = makeRepo();
       repo.findAnyActiveInstanceForUser.mockResolvedValue(instanceRow() as never);
       const orchestration = {
-        getInstance: vi.fn(async () => ({ terminalWsUrl: 'wss://terminal.example.com/42' })),
+        getInstance: vi.fn(async () => ({ terminalUrl: 'wss://terminal.example.com/42', services: [], status: 'running' })),
         createInstance: vi.fn(),
         stopInstance: vi.fn(),
         terminateInstance: vi.fn(),
