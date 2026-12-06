@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { HTTP_STATUS } from '../../../shared/constants';
 import { sendSuccess } from '../../../shared/utils';
-import type { OrgActor } from '../dto/org.dto';
+import type { AdminOrgListFilters, OrgActor, OrgUserListQuery } from '../dto/org.dto';
 import { classService } from '../services/class.service';
 import { orgService } from '../services/org.service';
 
@@ -29,8 +29,14 @@ export class OrgController {
   }
 
   async listOrgs(req: Request, res: Response): Promise<Response> {
-    const query = req.query as unknown as { page: number; pageSize: number; search?: string };
-    const result = await orgService.listOrgsAdmin(query.page, query.pageSize, query.search);
+    const query = req.query as unknown as AdminOrgListFilters & { page: number; pageSize: number };
+    const result = await orgService.listOrgsAdmin(query.page, query.pageSize, {
+      search: query.search || undefined,
+      industry: query.industry || undefined,
+      billing: query.billing,
+      createdWithinDays: query.createdWithinDays ? Number(query.createdWithinDays) : undefined,
+      sort: query.sort,
+    });
     return sendSuccess(res, result, 'Organizations retrieved successfully.');
   }
 
@@ -150,6 +156,18 @@ export class OrgController {
 
   async listOrgUsers(req: Request, res: Response): Promise<Response> {
     const orgId = await orgService.resolveScopedOrg(userIdFrom(req));
+    const query = req.query as unknown as Partial<OrgUserListQuery>;
+    if (query.page !== undefined) {
+      const result = await orgService.listOrgUsersPage(actorFrom(req), orgId, {
+        page: Number(query.page),
+        pageSize: Number(query.pageSize ?? 20),
+        role: query.role,
+        search: query.search || undefined,
+        sortBy: query.sortBy ?? 'name',
+        sortDir: query.sortDir ?? 'asc',
+      });
+      return sendSuccess(res, result, 'Organization members retrieved successfully.');
+    }
     const members = await orgService.listOrgUsers(actorFrom(req), orgId);
     return sendSuccess(res, members, 'Organization members retrieved successfully.');
   }
@@ -176,12 +194,13 @@ export class ClassController {
 
   async listClasses(req: Request, res: Response): Promise<Response> {
     const orgId = await orgService.resolveScopedOrg(userIdFrom(req));
-    const query = req.query as unknown as { page: number; pageSize: number };
+    const query = req.query as unknown as { page: number; pageSize: number; search?: string };
     const result = await classService.listClasses(
       actorFrom(req),
       orgId,
       query.page,
       query.pageSize,
+      query.search || undefined,
     );
     return sendSuccess(res, result, 'Classes retrieved successfully.');
   }
@@ -215,12 +234,18 @@ export class ClassController {
   }
 
   async getRoster(req: Request, res: Response): Promise<Response> {
-    const query = req.query as unknown as { page: number; pageSize: number; includeInactive?: string };
+    const query = req.query as unknown as {
+      page: number;
+      pageSize: number;
+      includeInactive?: string;
+      search?: string;
+    };
     const roster = await classService.getClassRoster(
       Number(req.params.classId),
       query.page,
       query.pageSize,
       toBoolean(query.includeInactive),
+      query.search || undefined,
     );
     return sendSuccess(res, roster, 'Roster retrieved successfully.');
   }
