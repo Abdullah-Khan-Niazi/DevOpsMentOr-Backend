@@ -4,6 +4,7 @@ import {
   activityLogs,
   categories,
   difficultyLevels,
+  labImages,
   labs,
   lessons,
   proLabs,
@@ -68,8 +69,30 @@ export interface LabRow {
   isPremium: boolean;
   estimatedHours: number;
   networkDiagramUrl: string | null;
+  /** Toolchain image (`lab_images`); null = not runnable. */
+  imageId: number | null;
+  imageName: string | null;
+  imageIsActive: boolean | null;
+  /** Per-lab overrides of the image defaults. */
+  cpuCores: number | null;
+  ramMb: number | null;
+  hasWalkthrough: boolean;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** `lab_images` row as read for provisioning. */
+export interface LabImageRow {
+  imageId: number;
+  name: string;
+  reference: string;
+  toolchain: string;
+  shellUser: 'student' | 'root';
+  exposedPorts: Array<{ port: number; label: string }>;
+  requiresSysbox: boolean;
+  defaultCpu: number;
+  defaultRamMb: number;
+  isActive: boolean;
 }
 
 /** Pro-lab extension row. */
@@ -79,7 +102,7 @@ export interface ProLabRow {
   networkIpRange: string | null;
   totalMachines: number;
   requiredRootCount: number;
-  flagValues: Record<string, string> | null;
+  flagValues: unknown;
   activeUsersCount: number;
 }
 
@@ -105,6 +128,9 @@ export interface InstanceRow {
   vpnId: number;
   labId: number | null;
   labType: LabType | null;
+  /** Quiz terminal instances only (recovered from the LAB_STARTED event): the image and the attempt they belong to. */
+  imageId: number | null;
+  quizAttemptId: number | null;
   hostname: string | null;
   assignedIp: string | null;
   sshPort: number;
@@ -196,6 +222,8 @@ interface InstanceSelectRow {
   vpnId: number;
   labId: number | null;
   labType: LabType | null;
+  imageId: number | null;
+  quizAttemptId: number | null;
   hostname: string | null;
   assignedIp: string | null;
   sshPort: number;
@@ -220,6 +248,8 @@ function labEventJoin() {
 
 const derivedLabId = sql<number | null>`json_extract(${activityLogs.details}, '$.labId')`;
 const derivedLabType = sql<LabType | null>`json_extract(${activityLogs.details}, '$.labType')`;
+const derivedImageId = sql<number | null>`json_extract(${activityLogs.details}, '$.imageId')`;
+const derivedQuizAttemptId = sql<number | null>`json_extract(${activityLogs.details}, '$.quizAttemptId')`;
 
 /**
  * F6 §08 data access. Every learner-scoped query pins `user_id = session
@@ -230,81 +260,21 @@ export class LabsRepository {
   /* ── Lab catalog ─────────────────────────────────────────────────────── */
 
   async findLabById(labId: number): Promise<LabRow | null> {
-    const rows = await db
-      .select({
-        labId: labs.labId,
-        labName: labs.labName,
-        slug: labs.slug,
-        description: labs.description,
-        difficultyId: labs.difficultyId,
-        difficultyName: difficultyLevels.name,
-        categoryId: labs.categoryId,
-        categoryName: categories.name,
-        labType: labs.labType,
-        isActive: labs.isActive,
-        isPremium: labs.isPremium,
-        estimatedHours: labs.estimatedHours,
-        networkDiagramUrl: labs.networkDiagramUrl,
-        createdAt: labs.createdAt,
-        updatedAt: labs.updatedAt,
-      })
-      .from(labs)
-      .leftJoin(difficultyLevels, eq(labs.difficultyId, difficultyLevels.difficultyId))
-      .leftJoin(categories, eq(labs.categoryId, categories.categoryId))
+    const rows = await this.labQuery()
       .where(eq(labs.labId, labId))
       .limit(1);
     return this.toLabRow(rows[0]);
   }
 
   async findLabBySlug(slug: string): Promise<LabRow | null> {
-    const rows = await db
-      .select({
-        labId: labs.labId,
-        labName: labs.labName,
-        slug: labs.slug,
-        description: labs.description,
-        difficultyId: labs.difficultyId,
-        difficultyName: difficultyLevels.name,
-        categoryId: labs.categoryId,
-        categoryName: categories.name,
-        labType: labs.labType,
-        isActive: labs.isActive,
-        isPremium: labs.isPremium,
-        estimatedHours: labs.estimatedHours,
-        networkDiagramUrl: labs.networkDiagramUrl,
-        createdAt: labs.createdAt,
-        updatedAt: labs.updatedAt,
-      })
-      .from(labs)
-      .leftJoin(difficultyLevels, eq(labs.difficultyId, difficultyLevels.difficultyId))
-      .leftJoin(categories, eq(labs.categoryId, categories.categoryId))
+    const rows = await this.labQuery()
       .where(eq(labs.slug, slug))
       .limit(1);
     return this.toLabRow(rows[0]);
   }
 
   async listLabs(includeInactive: boolean): Promise<LabRow[]> {
-    const rows = await db
-      .select({
-        labId: labs.labId,
-        labName: labs.labName,
-        slug: labs.slug,
-        description: labs.description,
-        difficultyId: labs.difficultyId,
-        difficultyName: difficultyLevels.name,
-        categoryId: labs.categoryId,
-        categoryName: categories.name,
-        labType: labs.labType,
-        isActive: labs.isActive,
-        isPremium: labs.isPremium,
-        estimatedHours: labs.estimatedHours,
-        networkDiagramUrl: labs.networkDiagramUrl,
-        createdAt: labs.createdAt,
-        updatedAt: labs.updatedAt,
-      })
-      .from(labs)
-      .leftJoin(difficultyLevels, eq(labs.difficultyId, difficultyLevels.difficultyId))
-      .leftJoin(categories, eq(labs.categoryId, categories.categoryId))
+    const rows = await this.labQuery()
       .where(includeInactive ? undefined : eq(labs.isActive, true))
       .orderBy(asc(labs.labName));
     return rows
@@ -322,9 +292,8 @@ export class LabsRepository {
       .limit(1);
     const row = rows[0];
     if (!row) return null;
-    // flag_values now holds the v2 step spec (read it with parseLabSpec); this
-    // narrow legacy type is kept only until the labs feature migrates.
-    return { ...row, flagValues: row.flagValues as Record<string, string> | null };
+    // flag_values holds the v3 spec: read it with parseLabSpec.
+    return row;
   }
 
   async findSherlockByLabId(labId: number): Promise<SherlockRow | null> {
@@ -341,7 +310,7 @@ export class LabsRepository {
     networkIpRange: string | null;
     totalMachines: number;
     requiredRootCount: number;
-    flagValues: Record<string, string> | null;
+    flagValues: Record<string, unknown> | null;
   }): Promise<number> {
     const inserted = await db.insert(proLabs).values(input);
     const id = inserted[0]?.insertId;
@@ -374,7 +343,7 @@ export class LabsRepository {
       networkIpRange?: string | null;
       totalMachines?: number;
       requiredRootCount?: number;
-      flagValues?: Record<string, string> | null;
+      flagValues?: Record<string, unknown> | null;
     },
   ): Promise<void> {
     await db.update(proLabs).set(patch).where(eq(proLabs.labId, labId));
@@ -431,6 +400,37 @@ export class LabsRepository {
 
   async setLabActive(labId: number, isActive: boolean): Promise<void> {
     await db.update(labs).set({ isActive }).where(eq(labs.labId, labId));
+  }
+
+  /** Toolchain image row by id (provisioning input). */
+  async findImageById(imageId: number): Promise<LabImageRow | null> {
+    const rows = await db.select().from(labImages).where(eq(labImages.imageId, imageId)).limit(1);
+    const row = rows[0];
+    if (!row) {
+      return null;
+    }
+    return {
+      imageId: row.imageId,
+      name: row.name,
+      reference: row.reference,
+      toolchain: row.toolchain,
+      shellUser: row.shellUser,
+      exposedPorts: row.exposedPorts ?? [],
+      requiresSysbox: row.requiresSysbox,
+      defaultCpu: row.defaultCpu,
+      defaultRamMb: row.defaultRamMb,
+      isActive: row.isActive,
+    };
+  }
+
+  /** Learner walkthrough markdown of a lab (admin editor only; learners read it through WalkthroughService). */
+  async findWalkthroughMd(labId: number): Promise<string | null> {
+    const rows = await db
+      .select({ walkthroughMd: labs.walkthroughMd })
+      .from(labs)
+      .where(eq(labs.labId, labId))
+      .limit(1);
+    return rows[0]?.walkthroughMd ?? null;
   }
 
   /* ── pwnbox_instances ─────────────────────────────────────────────────── */
@@ -1114,6 +1114,38 @@ export class LabsRepository {
 
   /* ── Row mappers ──────────────────────────────────────────────────────── */
 
+  /** Lab select joined to difficulty, category and image (callers add `where`, `orderBy`, `limit`). */
+  private labQuery() {
+    return db
+      .select({
+        labId: labs.labId,
+        labName: labs.labName,
+        slug: labs.slug,
+        description: labs.description,
+        difficultyId: labs.difficultyId,
+        difficultyName: difficultyLevels.name,
+        categoryId: labs.categoryId,
+        categoryName: categories.name,
+        labType: labs.labType,
+        isActive: labs.isActive,
+        isPremium: labs.isPremium,
+        estimatedHours: labs.estimatedHours,
+        networkDiagramUrl: labs.networkDiagramUrl,
+        imageId: labs.imageId,
+        imageName: labImages.name,
+        imageIsActive: labImages.isActive,
+        cpuCores: labs.cpuCores,
+        ramMb: labs.ramMb,
+        hasWalkthrough: sql<number>`(length(${labs.walkthroughMd}) > 0)`,
+        createdAt: labs.createdAt,
+        updatedAt: labs.updatedAt,
+      })
+      .from(labs)
+      .leftJoin(difficultyLevels, eq(labs.difficultyId, difficultyLevels.difficultyId))
+      .leftJoin(categories, eq(labs.categoryId, categories.categoryId))
+      .leftJoin(labImages, eq(labs.imageId, labImages.imageId));
+  }
+
   private instanceSelect() {
     return {
       instanceId: pwnboxInstances.instanceId,
@@ -1121,6 +1153,8 @@ export class LabsRepository {
       vpnId: pwnboxInstances.vpnId,
       labId: derivedLabId,
       labType: derivedLabType,
+      imageId: derivedImageId,
+      quizAttemptId: derivedQuizAttemptId,
       hostname: pwnboxInstances.hostname,
       assignedIp: pwnboxInstances.assignedIp,
       sshPort: pwnboxInstances.sshPort,
@@ -1145,6 +1179,8 @@ export class LabsRepository {
       vpnId: Number(row.vpnId),
       labId: row.labId !== null ? Number(row.labId) : null,
       labType: row.labType,
+      imageId: row.imageId !== null && row.imageId !== undefined ? Number(row.imageId) : null,
+      quizAttemptId: row.quizAttemptId !== null && row.quizAttemptId !== undefined ? Number(row.quizAttemptId) : null,
       hostname: row.hostname,
       assignedIp: row.assignedIp,
       sshPort: Number(row.sshPort),
@@ -1169,6 +1205,8 @@ export class LabsRepository {
       vpnId: row.vpnId,
       labId: row.labId,
       labType: row.labType,
+      imageId: row.imageId,
+      quizAttemptId: row.quizAttemptId,
       hostname: row.hostname,
       assignedIp: row.assignedIp,
       sshPort: row.sshPort,
@@ -1200,6 +1238,12 @@ export class LabsRepository {
       isPremium: boolean;
       estimatedHours: number;
       networkDiagramUrl: string | null;
+      imageId: number | null;
+      imageName: string | null;
+      imageIsActive: boolean | null;
+      cpuCores: number | null;
+      ramMb: number | null;
+      hasWalkthrough: number | boolean | null;
       createdAt: Date;
       updatedAt: Date;
     } | undefined,
@@ -1209,7 +1253,12 @@ export class LabsRepository {
     }
     const labType: LabType =
       row.labType === 'sherlock' || row.labType === 'vip_lab' ? row.labType : 'pro_lab';
-    return { ...row, labType };
+    return {
+      ...row,
+      labType,
+      imageIsActive: row.imageIsActive === null ? null : Boolean(row.imageIsActive),
+      hasWalkthrough: Boolean(Number(row.hasWalkthrough ?? 0)),
+    };
   }
 }
 
