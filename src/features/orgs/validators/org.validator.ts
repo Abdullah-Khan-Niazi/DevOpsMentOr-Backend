@@ -182,6 +182,10 @@ export const adminOrgListQuerySchema = z
     page: z.coerce.number().int().min(1).default(1),
     pageSize: z.coerce.number().int().min(1).max(100).default(25),
     search: z.string().max(100).optional(),
+    industry: z.string().max(100).optional(),
+    billing: z.enum(['with', 'without']).optional(),
+    createdWithinDays: z.coerce.number().int().min(1).max(3650).optional(),
+    sort: z.enum(['newest', 'oldest', 'name_asc', 'name_desc']).default('newest'),
   })
   .strip();
 
@@ -190,6 +194,26 @@ export const orgListQuerySchema = z
   .object({
     page: z.coerce.number().int().min(1).default(1),
     pageSize: z.coerce.number().int().min(1).max(100).default(25),
+  })
+  .strip();
+
+/** GET /org/classes query with an optional name/slug search. */
+export const orgClassListQuerySchema = orgListQuerySchema.extend({
+  search: z.string().trim().max(100).optional(),
+});
+
+/**
+ * GET /org/users query. Without `page` the endpoint keeps its legacy full-array response (used by
+ * pickers and the dashboard); with it the response is one page plus per-role counts.
+ */
+export const orgUsersQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).optional(),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+    role: z.enum(['org_admin', 'professor', 'org_student']).optional(),
+    search: z.string().trim().max(100).optional(),
+    sortBy: z.enum(['name', 'role', 'classes', 'enrolledAt']).default('name'),
+    sortDir: z.enum(['asc', 'desc']).default('asc'),
   })
   .strip();
 
@@ -202,6 +226,7 @@ export const rosterQuerySchema = z
       .enum(['true', 'false'])
       .transform((value) => value === 'true')
       .optional(),
+    search: z.string().trim().max(100).optional(),
   })
   .strip();
 
