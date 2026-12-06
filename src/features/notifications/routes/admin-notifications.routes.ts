@@ -9,6 +9,7 @@ import { asyncHandler } from '../../../shared/utils';
 import { adminAnnouncementController } from '../controllers/admin-announcement.controller';
 import {
   adminAnnouncementIdParamSchema,
+  adminAnnouncementListQuerySchema,
   createAnnouncementSchema,
   updateAnnouncementSchema,
 } from '../validators/notifications.validator';
@@ -25,6 +26,7 @@ adminNotificationsRouter.use(authenticate);
 adminNotificationsRouter.get(
   '/announcements',
   authorizePermissions(PERMISSIONS.PLATFORM_CONTENT_MODERATE),
+  validateRequest(adminAnnouncementListQuerySchema, 'query'),
   asyncHandler((req, res) => adminAnnouncementController.list(req, res)),
 );
 
