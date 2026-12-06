@@ -1,5 +1,6 @@
 import { env } from '../../../app/config';
 import { logger } from '../../../shared/logger';
+import { jobRunRecorder, OBS_JOB_NAMES } from '../../../shared/observability';
 import type { GamificationRepository } from '../repositories/gamification.repository';
 import { gamificationRepository } from '../repositories/gamification.repository';
 import type { LeaderboardService } from '../services/leaderboard.service';
@@ -83,6 +84,7 @@ export class LeaderboardComputationJob {
       });
     }, this.deps.intervalMinutes * 60 * 1000);
     this.timer.unref();
+    jobRunRecorder.schedule(OBS_JOB_NAMES.LEADERBOARD_COMPUTATION, this.deps.intervalMinutes * 60 * 1000);
     logger.info(`Leaderboard computation job started (interval: ${this.deps.intervalMinutes}m)`);
   }
 
@@ -101,7 +103,11 @@ export class LeaderboardComputationJob {
   /** One computation cycle (joins the in-flight one); exposed for tests. */
   run(): Promise<LeaderboardRunResult> {
     if (!this.inFlight) {
-      this.inFlight = this.compute().finally(() => {
+      this.inFlight = jobRunRecorder
+        .track(OBS_JOB_NAMES.LEADERBOARD_COMPUTATION, this.deps.intervalMinutes * 60 * 1000, () =>
+          this.compute(),
+        )
+        .finally(() => {
         this.inFlight = null;
       });
     }
