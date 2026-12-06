@@ -208,3 +208,13 @@ export const createApiTokenSchema = z
     expiresInDays: z.coerce.number().int().positive().max(365).optional(),
   })
   .strip();
+/**
+ * GET /auth/login-history. Without `page` the legacy array (latest 50) is returned; with it
+ * `{ data, page, pageSize, total, totalPages }`.
+ */
+export const loginHistoryQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).optional(),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  })
+  .strip();
