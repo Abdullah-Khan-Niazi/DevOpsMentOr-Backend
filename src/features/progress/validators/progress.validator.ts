@@ -89,6 +89,20 @@ export const staffCourseQuerySchema = z
   })
   .strip();
 
+/**
+ * GET /progress/org/:orgId/students. Without `page` the legacy full array is returned; with it one
+ * page `{ data, page, pageSize, total, totalPages }`.
+ */
+export const orgStudentsQuerySchema = staffCourseQuerySchema.extend({
+  page: z.coerce.number().int().min(1).optional(),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  search: z.string().trim().max(100).optional(),
+  sortBy: z
+    .enum(['fullName', 'progressPercentage', 'labsCompleted', 'lastActiveAt', 'status'])
+    .default('fullName'),
+  sortDir: z.enum(['asc', 'desc']).default('asc'),
+});
+
 /** POST /progress/quiz-attempts/:attemptId/answers (one question per request). */
 export const submitQuizAnswerSchema = z.object({
   questionId: z.number().int().positive(),
