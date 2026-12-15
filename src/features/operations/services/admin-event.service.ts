@@ -1,10 +1,6 @@
 import { AUDIT_ACTIONS } from '../../../shared/constants';
-import { NotFoundError } from '../../../shared/errors';
-import type {
-  AdminEventDto,
-  AdminEventListDto,
-  EventAttendeeDto,
-} from '../dto/operations.dto';
+import { NotFoundError, ValidationError } from '../../../shared/errors';
+import type { AdminEventDto, AdminEventListDto, EventAttendeeDto } from '../dto/operations.dto';
 import type {
   AdminEventFilter,
   IOperationsRepository,
@@ -12,6 +8,31 @@ import type {
 import { operationsRepository } from '../repositories/operations.repository';
 import type { AuditLogService } from '../../../features/admin/services/audit-log.service';
 import { auditLogService } from '../../../features/admin/services/audit-log.service';
+
+/**
+ * Cross-field schedule rules, checked on the merged result so a PATCH that moves only one
+ * date cannot leave the event ending before it starts or closing registration after it began.
+ */
+export function assertEventSchedule(schedule: {
+  startTime: Date;
+  endTime: Date | null;
+  registrationDeadline: Date | null;
+}): void {
+  const { startTime, endTime, registrationDeadline } = schedule;
+  if (endTime && endTime.getTime() <= startTime.getTime()) {
+    throw new ValidationError('The event must end after it starts.', [
+      { path: 'endTime', message: 'endTime must be after startTime.' },
+    ]);
+  }
+  if (registrationDeadline && registrationDeadline.getTime() > (endTime ?? startTime).getTime()) {
+    throw new ValidationError('Registration must close before the event ends.', [
+      {
+        path: 'registrationDeadline',
+        message: 'registrationDeadline must not be after the event.',
+      },
+    ]);
+  }
+}
 
 /** Identity of the platform admin performing a mutation (for audit rows). */
 export interface AdminActor {
@@ -56,7 +77,9 @@ export class AdminEventService {
     ]);
 
     const counts = new Map<number, { registered: number; waitlisted: number }>();
-    const grouped = await this.deps.repo.countRegistrationsByEventIds(rows.map((row) => row.eventId));
+    const grouped = await this.deps.repo.countRegistrationsByEventIds(
+      rows.map((row) => row.eventId),
+    );
     for (const row of grouped) {
       const entry = counts.get(row.eventId) ?? { registered: 0, waitlisted: 0 };
       if (row.status === 'registered' || row.status === 'attended') {
@@ -117,6 +140,7 @@ export class AdminEventService {
       isActive: boolean;
     },
   ): Promise<AdminEventDto> {
+    assertEventSchedule(input);
     const eventId = await this.deps.repo.insertEvent({
       ...input,
       price: input.price.toFixed(2),
@@ -165,6 +189,23 @@ export class AdminEventService {
       throw new NotFoundError('Event not found.');
     }
 
+    // Only re-check when the patch touches the schedule, so an unrelated edit (for example
+    // toggling `isActive`) is never blocked by an older, already inconsistent row.
+    const touchesSchedule =
+      patch.startTime !== undefined ||
+      patch.endTime !== undefined ||
+      patch.registrationDeadline !== undefined;
+    if (touchesSchedule) {
+      assertEventSchedule({
+        startTime: patch.startTime ?? existing.startTime,
+        endTime: patch.endTime !== undefined ? patch.endTime : existing.endTime,
+        registrationDeadline:
+          patch.registrationDeadline !== undefined
+            ? patch.registrationDeadline
+            : existing.registrationDeadline,
+      });
+    }
+
     await this.deps.repo.updateEvent(eventId, {
       ...(patch.title !== undefined && { title: patch.title }),
       ...(patch.description !== undefined && { description: patch.description }),
@@ -188,7 +229,10 @@ export class AdminEventService {
       action: AUDIT_ACTIONS.UPDATE_EVENT,
       targetType: 'event',
       targetId: eventId,
-      changes: { before: { title: existing.title }, after: { title: patch.title ?? existing.title } },
+      changes: {
+        before: { title: existing.title },
+        after: { title: patch.title ?? existing.title },
+      },
       ipAddress: actor.ipAddress,
       userAgent: actor.userAgent,
     });
@@ -225,7 +269,9 @@ export class AdminEventService {
     };
   }
 
-  private async registrationCounts(eventId: number): Promise<{ registered: number; waitlisted: number }> {
+  private async registrationCounts(
+    eventId: number,
+  ): Promise<{ registered: number; waitlisted: number }> {
     const rows = await this.deps.repo.countRegistrationsByStatus(eventId);
     const counts = { registered: 0, waitlisted: 0 };
     for (const row of rows) {

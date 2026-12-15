@@ -34,26 +34,29 @@ function defaultDeps(): EventServiceDeps {
   return { repo: operationsRepository, notify: notificationService };
 }
 
-function toDto(row: {
-  eventId: number;
-  title: string;
-  description: string | null;
-  location: string | null;
-  eventType: EventDto['eventType'];
-  startTime: Date;
-  endTime: Date | null;
-  timezone: string | null;
-  maxAttendees: number;
-  isFree: boolean;
-  price: string;
-  registrationDeadline: Date | null;
-  bannerUrl: string | null;
-  isActive: boolean;
-}, extra: {
-  isFull: boolean;
-  isRegistered: boolean;
-  registrationStatus: EventDto['registrationStatus'];
-}): EventDto {
+function toDto(
+  row: {
+    eventId: number;
+    title: string;
+    description: string | null;
+    location: string | null;
+    eventType: EventDto['eventType'];
+    startTime: Date;
+    endTime: Date | null;
+    timezone: string | null;
+    maxAttendees: number;
+    isFree: boolean;
+    price: string;
+    registrationDeadline: Date | null;
+    bannerUrl: string | null;
+    isActive: boolean;
+  },
+  extra: {
+    isFull: boolean;
+    isRegistered: boolean;
+    registrationStatus: EventDto['registrationStatus'];
+  },
+): EventDto {
   return {
     eventId: row.eventId,
     title: row.title,
@@ -133,7 +136,10 @@ export class EventService {
   }
 
   /** OPS-11: register (or waitlist) for an event. */
-  async register(eventId: number, userId: number): Promise<{ status: 'registered' | 'waitlisted' }> {
+  async register(
+    eventId: number,
+    userId: number,
+  ): Promise<{ status: 'registered' | 'waitlisted' }> {
     const event = await this.deps.repo.findEventById(eventId);
     if (!event || !event.isActive) {
       throw new NotFoundError('Event not found.');
@@ -142,7 +148,9 @@ export class EventService {
     const existing = await this.deps.repo.findRegistration(eventId, userId);
     if (existing) {
       if (existing.status === 'cancelled') {
-        throw new ConflictError('Your previous registration was cancelled; please contact an organizer.');
+        throw new ConflictError(
+          'Your previous registration was cancelled; please contact an organizer.',
+        );
       }
       throw new ConflictError('You are already registered for this event.');
     }

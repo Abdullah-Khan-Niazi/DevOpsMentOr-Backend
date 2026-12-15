@@ -13,12 +13,7 @@ export class NotificationController {
     const page = Number(req.query.page);
     const limit = Number(req.query.limit);
     const unreadOnly = req.query.unreadOnly === 'true';
-    const inbox = await this.service.listInbox(
-      Number(req.user?.sub),
-      page,
-      limit,
-      unreadOnly,
-    );
+    const inbox = await this.service.listInbox(Number(req.user?.sub), page, limit, unreadOnly);
     return sendSuccess(res, inbox, 'Notifications retrieved successfully.');
   }
 
@@ -28,7 +23,11 @@ export class NotificationController {
     if (!updated) {
       throw new NotFoundError('Notification not found.');
     }
-    return sendSuccess(res, { notificationId: Number(req.params.id), isRead: true }, 'Notification marked as read.');
+    return sendSuccess(
+      res,
+      { notificationId: Number(req.params.id), isRead: true },
+      'Notification marked as read.',
+    );
   }
 
   /** OPS-03: mark every owned notification read. */
@@ -43,7 +42,11 @@ export class NotificationController {
     if (!dismissed) {
       throw new NotFoundError('Notification not found.');
     }
-    return sendSuccess(res, { notificationId: Number(req.params.id), isDismissed: true }, 'Notification dismissed.');
+    return sendSuccess(
+      res,
+      { notificationId: Number(req.params.id), isDismissed: true },
+      'Notification dismissed.',
+    );
   }
 
   /** OPS-05: list channel preferences. */

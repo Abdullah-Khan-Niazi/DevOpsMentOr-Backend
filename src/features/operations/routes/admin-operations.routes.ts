@@ -18,6 +18,7 @@ import {
   eventIdParamSchema,
   templateIdParamSchema,
   updateEmailTemplateSchema,
+  previewEmailTemplateSchema,
   updateEventSchema,
   uploadFileQuerySchema,
 } from '../validators/operations.validator';
@@ -93,7 +94,16 @@ adminOperationsRouter.post(
   '/email-templates/:id/preview',
   authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
   validateRequest(templateIdParamSchema, 'params'),
+  validateRequest(previewEmailTemplateSchema),
   asyncHandler((req, res) => emailTemplateController.preview(req, res)),
+);
+
+/** POST /api/admin/email-templates/:id/test: send the rendered sample to the acting admin. */
+adminOperationsRouter.post(
+  '/email-templates/:id/test',
+  authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
+  validateRequest(templateIdParamSchema, 'params'),
+  asyncHandler((req, res) => emailTemplateController.testSend(req, res)),
 );
 
 /** OPS-43: POST /api/admin/files (multipart upload). */

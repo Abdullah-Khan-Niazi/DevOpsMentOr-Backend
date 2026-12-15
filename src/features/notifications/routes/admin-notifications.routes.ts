@@ -1,14 +1,11 @@
 import { Router } from 'express';
 import { PERMISSIONS } from '../../../shared/constants';
-import {
-  authenticate,
-  authorizePermissions,
-  validateRequest,
-} from '../../../shared/middleware';
+import { authenticate, authorizePermissions, validateRequest } from '../../../shared/middleware';
 import { asyncHandler } from '../../../shared/utils';
 import { adminAnnouncementController } from '../controllers/admin-announcement.controller';
 import {
   adminAnnouncementIdParamSchema,
+  publishAnnouncementSchema,
   adminAnnouncementListQuerySchema,
   createAnnouncementSchema,
   updateAnnouncementSchema,
@@ -52,7 +49,24 @@ adminNotificationsRouter.patch(
   '/announcements/:id/publish',
   authorizePermissions(PERMISSIONS.PLATFORM_CONTENT_MODERATE),
   validateRequest(adminAnnouncementIdParamSchema, 'params'),
+  validateRequest(publishAnnouncementSchema),
   asyncHandler((req, res) => adminAnnouncementController.publish(req, res)),
+);
+
+/** PATCH /api/admin/announcements/:id/unpublish: back to draft. */
+adminNotificationsRouter.patch(
+  '/announcements/:id/unpublish',
+  authorizePermissions(PERMISSIONS.PLATFORM_CONTENT_MODERATE),
+  validateRequest(adminAnnouncementIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminAnnouncementController.unpublish(req, res)),
+);
+
+/** DELETE /api/admin/announcements/:id */
+adminNotificationsRouter.delete(
+  '/announcements/:id',
+  authorizePermissions(PERMISSIONS.PLATFORM_CONTENT_MODERATE),
+  validateRequest(adminAnnouncementIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminAnnouncementController.remove(req, res)),
 );
 
 export { adminNotificationsRouter };

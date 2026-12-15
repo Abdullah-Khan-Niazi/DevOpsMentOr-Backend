@@ -8,9 +8,7 @@ import {
   files,
   users,
 } from '../../../app/database/schema';
-import type {
-  EventAttendeeDto,
-} from '../dto/operations.dto';
+import type { EventAttendeeDto } from '../dto/operations.dto';
 
 /**
  * F8 data access for events, event registrations, files/downloads and
@@ -137,14 +135,21 @@ export interface IOperationsRepository {
     eventId: number,
     status: 'registered' | 'attended' | 'cancelled' | 'waitlisted' | undefined,
   ): Promise<number>;
-  countRegistrationsByStatus(eventId: number): Promise<
+  countRegistrationsByStatus(
+    eventId: number,
+  ): Promise<
     Array<{ status: 'registered' | 'attended' | 'cancelled' | 'waitlisted'; value: number }>
   >;
   // files
   findFileById(fileId: number): Promise<FileRow | undefined>;
   listFiles(skip: number, take: number): Promise<FileRow[]>;
   countFiles(): Promise<number>;
-  insertDownload(userId: number, fileId: number, ipAddress: string | null, userAgent: string | null): Promise<void>;
+  insertDownload(
+    userId: number,
+    fileId: number,
+    ipAddress: string | null,
+    userAgent: string | null,
+  ): Promise<void>;
   incrementDownloadsCount(fileId: number): Promise<void>;
   // email templates
   listEmailTemplates(): Promise<EmailTemplateRow[]>;
@@ -153,6 +158,7 @@ export interface IOperationsRepository {
     templateId: number,
     patch: { subject?: string; bodyHtml?: string; bodyText?: string; isActive?: boolean },
   ): Promise<void>;
+  findUserEmail(userId: number): Promise<string | undefined>;
 }
 
 export class OperationsRepository implements IOperationsRepository {
@@ -187,11 +193,7 @@ export class OperationsRepository implements IOperationsRepository {
   }
 
   async findEventById(eventId: number): Promise<EventRow | undefined> {
-    const rows = await db
-      .select()
-      .from(events)
-      .where(eq(events.eventId, eventId))
-      .limit(1);
+    const rows = await db.select().from(events).where(eq(events.eventId, eventId)).limit(1);
     return rows[0];
   }
 
@@ -206,14 +208,16 @@ export class OperationsRepository implements IOperationsRepository {
   }
 
   async listAdminEvents(filter: AdminEventFilter, skip: number, take: number): Promise<EventRow[]> {
-    return db
-      .select()
-      .from(events)
-      .where(this.adminEventWhere(filter))
-      // Upcoming reads soonest first; past and all read newest first.
-      .orderBy(filter.when === 'upcoming' ? asc(events.startTime) : desc(events.startTime))
-      .limit(take)
-      .offset(skip);
+    return (
+      db
+        .select()
+        .from(events)
+        .where(this.adminEventWhere(filter))
+        // Upcoming reads soonest first; past and all read newest first.
+        .orderBy(filter.when === 'upcoming' ? asc(events.startTime) : desc(events.startTime))
+        .limit(take)
+        .offset(skip)
+    );
   }
 
   async countAdminEvents(filter: AdminEventFilter): Promise<number> {
@@ -265,12 +269,7 @@ export class OperationsRepository implements IOperationsRepository {
     const rows = await db
       .select()
       .from(eventRegistrations)
-      .where(
-        and(
-          eq(eventRegistrations.eventId, eventId),
-          eq(eventRegistrations.userId, userId),
-        ),
-      )
+      .where(and(eq(eventRegistrations.eventId, eventId), eq(eventRegistrations.userId, userId)))
       .limit(1);
     return rows[0];
   }
@@ -331,10 +330,7 @@ export class OperationsRepository implements IOperationsRepository {
   }
 
   async updateEvent(eventId: number, patch: Partial<Record<string, unknown>>): Promise<void> {
-    await db
-      .update(events)
-      .set(patch)
-      .where(eq(events.eventId, eventId));
+    await db.update(events).set(patch).where(eq(events.eventId, eventId));
   }
 
   async listAttendees(
@@ -384,7 +380,9 @@ export class OperationsRepository implements IOperationsRepository {
     return rows[0]?.value ?? 0;
   }
 
-  async countRegistrationsByStatus(eventId: number): Promise<
+  async countRegistrationsByStatus(
+    eventId: number,
+  ): Promise<
     Array<{ status: 'registered' | 'attended' | 'cancelled' | 'waitlisted'; value: number }>
   > {
     return db
@@ -400,21 +398,12 @@ export class OperationsRepository implements IOperationsRepository {
   // ---------------- files ----------------
 
   async findFileById(fileId: number): Promise<FileRow | undefined> {
-    const rows = await db
-      .select()
-      .from(files)
-      .where(eq(files.fileId, fileId))
-      .limit(1);
+    const rows = await db.select().from(files).where(eq(files.fileId, fileId)).limit(1);
     return rows[0];
   }
 
   async listFiles(skip: number, take: number): Promise<FileRow[]> {
-    return db
-      .select()
-      .from(files)
-      .orderBy(desc(files.createdAt))
-      .limit(take)
-      .offset(skip);
+    return db.select().from(files).orderBy(desc(files.createdAt)).limit(take).offset(skip);
   }
 
   async countFiles(): Promise<number> {
@@ -446,10 +435,16 @@ export class OperationsRepository implements IOperationsRepository {
   // ---------------- email templates ----------------
 
   async listEmailTemplates(): Promise<EmailTemplateRow[]> {
-    return db
-      .select()
-      .from(emailTemplates)
-      .orderBy(desc(emailTemplates.updatedAt));
+    return db.select().from(emailTemplates).orderBy(desc(emailTemplates.updatedAt));
+  }
+
+  async findUserEmail(userId: number): Promise<string | undefined> {
+    const rows = await db
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.userId, userId))
+      .limit(1);
+    return rows[0]?.email;
   }
 
   async findEmailTemplateById(templateId: number): Promise<EmailTemplateRow | undefined> {
@@ -465,10 +460,7 @@ export class OperationsRepository implements IOperationsRepository {
     templateId: number,
     patch: { subject?: string; bodyHtml?: string; bodyText?: string; isActive?: boolean },
   ): Promise<void> {
-    await db
-      .update(emailTemplates)
-      .set(patch)
-      .where(eq(emailTemplates.templateId, templateId));
+    await db.update(emailTemplates).set(patch).where(eq(emailTemplates.templateId, templateId));
   }
 }
 

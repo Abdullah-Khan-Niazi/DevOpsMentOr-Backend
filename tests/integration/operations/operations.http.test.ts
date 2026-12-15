@@ -350,6 +350,7 @@ describe(' HTTP integration + security matrix', () => {
       expect(adminAnnouncementServiceMock.publish).toHaveBeenCalledWith(
         expect.objectContaining({ userId: 1 }),
         2,
+        { sendEmail: false },
       );
     });
   });
@@ -525,6 +526,21 @@ describe(' HTTP integration + security matrix', () => {
       expect(adminModerationServiceMock.resolveReport).toHaveBeenCalledWith(
         expect.objectContaining({ userId: 1 }),
         21,
+        false,
+      );
+    });
+
+    it('passes removeContent through when resolving', async () => {
+      asUser({ sub: 1, permissions: MODERATOR });
+      adminModerationServiceMock.resolveReport.mockResolvedValue({ reportId: 21 });
+      await request(app)
+        .patch('/admin/reports/21/resolve')
+        .send({ removeContent: true })
+        .expect(200);
+      expect(adminModerationServiceMock.resolveReport).toHaveBeenLastCalledWith(
+        expect.objectContaining({ userId: 1 }),
+        21,
+        true,
       );
     });
 
@@ -718,7 +734,7 @@ describe(' HTTP integration + security matrix', () => {
         bodyText: 'Hi',
       });
       await request(app).post('/admin/email-templates/1/preview').expect(200);
-      expect(emailTemplateServiceMock.preview).toHaveBeenCalledWith(1);
+      expect(emailTemplateServiceMock.preview).toHaveBeenCalledWith(1, {});
     });
   });
 

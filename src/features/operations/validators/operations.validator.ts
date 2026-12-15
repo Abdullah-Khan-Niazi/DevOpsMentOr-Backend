@@ -18,14 +18,10 @@ export const listEventsQuerySchema = z
   .strip();
 
 /** OPS-10/11/12: `:eventId` route param. */
-export const eventIdParamSchema = z
-  .object({ eventId: z.coerce.number().int().positive() })
-  .strip();
+export const eventIdParamSchema = z.object({ eventId: z.coerce.number().int().positive() }).strip();
 
 /** OPS-20: `:fileId` route param. */
-export const fileIdParamSchema = z
-  .object({ fileId: z.coerce.number().int().positive() })
-  .strip();
+export const fileIdParamSchema = z.object({ fileId: z.coerce.number().int().positive() }).strip();
 
 /** OPS-24: `POST /api/admin/events` payload. */
 export const createEventSchema = z
@@ -100,10 +96,17 @@ export const updateEmailTemplateSchema = z
   })
   .strip();
 
-/** OPS-35/36/37: `:id` route param (email templates). */
-export const templateIdParamSchema = z
-  .object({ id: z.coerce.number().int().positive() })
+/** OPS-37: optional unsaved draft to render instead of the stored template (live editor preview). */
+export const previewEmailTemplateSchema = z
+  .object({
+    subject: z.string().max(255).optional(),
+    bodyHtml: z.string().max(200_000).optional(),
+    bodyText: z.string().max(100_000).nullish(),
+  })
   .strip();
+
+/** OPS-35/36/37: `:id` route param (email templates). */
+export const templateIdParamSchema = z.object({ id: z.coerce.number().int().positive() }).strip();
 
 /** OPS-43: multipart admin file upload metadata query. */
 export const uploadFileQuerySchema = z

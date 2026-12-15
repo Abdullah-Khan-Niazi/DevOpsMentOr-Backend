@@ -4,7 +4,10 @@ import {
   announcementReads,
   announcements,
   notificationPreferences,
+  auditLogs,
   notifications,
+  userSettings,
+  users,
 } from '../../../app/database/schema';
 import type { NotificationType } from '../dto/notifications.dto';
 
@@ -68,6 +71,13 @@ export interface INotificationsRepository {
     inAppEnabled: boolean,
   ): Promise<void>;
   listPreferences(userId: number): Promise<PreferenceRow[]>;
+  /** One page of users who may receive announcement email, ordered by id (keyset pagination). */
+  listAnnouncementEmailRecipients(
+    afterUserId: number,
+    limit: number,
+  ): Promise<Array<{ userId: number; email: string; fullName: string | null }>>;
+  /** True when this announcement was already emailed once (survives unpublish and republish). */
+  wasAnnouncementEmailed(announcementId: number): Promise<boolean>;
   listInbox(
     userId: number,
     skip: number,
@@ -108,11 +118,50 @@ export interface INotificationsRepository {
       expiresAt: Date | null;
     }>,
   ): Promise<void>;
+  deleteAnnouncement(announcementId: number): Promise<void>;
   markAnnouncementRead(announcementId: number, userId: number): Promise<void>;
   listReadAnnouncementIds(userId: number): Promise<number[]>;
 }
 
 export class NotificationsRepository implements INotificationsRepository {
+  async listAnnouncementEmailRecipients(
+    afterUserId: number,
+    limit: number,
+  ): Promise<Array<{ userId: number; email: string; fullName: string | null }>> {
+    // Active, verified, not banned; opted out through the account switch (user_settings.notify_email)
+    // or the per-type preference (`system`, the type announcements belong to) means no email.
+    return db
+      .select({ userId: users.userId, email: users.email, fullName: users.fullName })
+      .from(users)
+      .where(
+        and(
+          sql`${users.userId} > ${afterUserId}`,
+          eq(users.isActive, true),
+          eq(users.isBanned, false),
+          eq(users.isVerified, true),
+          sql`NOT EXISTS (SELECT 1 FROM ${userSettings} WHERE ${userSettings.userId} = ${users.userId} AND ${userSettings.settingKey} = 'notify_email' AND JSON_UNQUOTE(${userSettings.settingValue}) = 'false')`,
+          sql`NOT EXISTS (SELECT 1 FROM ${notificationPreferences} WHERE ${notificationPreferences.userId} = ${users.userId} AND ${notificationPreferences.type} = 'system' AND ${notificationPreferences.emailEnabled} = 0)`,
+        ),
+      )
+      .orderBy(users.userId)
+      .limit(limit);
+  }
+
+  async wasAnnouncementEmailed(announcementId: number): Promise<boolean> {
+    const rows = await db
+      .select({ id: auditLogs.logId })
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.action, 'email_announcement'),
+          eq(auditLogs.targetType, 'announcement'),
+          eq(auditLogs.targetId, announcementId),
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
   async insertNotification(
     userId: number,
     type: NotificationType,
@@ -141,10 +190,7 @@ export class NotificationsRepository implements INotificationsRepository {
       .select()
       .from(notificationPreferences)
       .where(
-        and(
-          eq(notificationPreferences.userId, userId),
-          eq(notificationPreferences.type, type),
-        ),
+        and(eq(notificationPreferences.userId, userId), eq(notificationPreferences.type, type)),
       )
       .limit(1);
     return rows[0];
@@ -166,7 +212,10 @@ export class NotificationsRepository implements INotificationsRepository {
   }
 
   async listPreferences(userId: number): Promise<PreferenceRow[]> {
-    return db.select().from(notificationPreferences).where(eq(notificationPreferences.userId, userId));
+    return db
+      .select()
+      .from(notificationPreferences)
+      .where(eq(notificationPreferences.userId, userId));
   }
 
   async listInbox(
@@ -226,10 +275,7 @@ export class NotificationsRepository implements INotificationsRepository {
       .select()
       .from(notifications)
       .where(
-        and(
-          eq(notifications.notificationId, notificationId),
-          eq(notifications.userId, userId),
-        ),
+        and(eq(notifications.notificationId, notificationId), eq(notifications.userId, userId)),
       )
       .limit(1);
     return rows[0];
@@ -268,10 +314,7 @@ export class NotificationsRepository implements INotificationsRepository {
       .update(notifications)
       .set({ isDismissed: true })
       .where(
-        and(
-          eq(notifications.notificationId, notificationId),
-          eq(notifications.userId, userId),
-        ),
+        and(eq(notifications.notificationId, notificationId), eq(notifications.userId, userId)),
       );
     return updated[0]?.affectedRows ?? 0;
   }
@@ -303,10 +346,7 @@ export class NotificationsRepository implements INotificationsRepository {
   }
 
   async listAnnouncements(): Promise<AnnouncementRow[]> {
-    return db
-      .select()
-      .from(announcements)
-      .orderBy(desc(announcements.createdAt));
+    return db.select().from(announcements).orderBy(desc(announcements.createdAt));
   }
 
   async listAnnouncementsPage(
@@ -363,6 +403,11 @@ export class NotificationsRepository implements INotificationsRepository {
       .update(announcements)
       .set({ ...patch, updatedAt: new Date() })
       .where(eq(announcements.announcementId, announcementId));
+  }
+
+  async deleteAnnouncement(announcementId: number): Promise<void> {
+    await db.delete(announcementReads).where(eq(announcementReads.announcementId, announcementId));
+    await db.delete(announcements).where(eq(announcements.announcementId, announcementId));
   }
 
   async markAnnouncementRead(announcementId: number, userId: number): Promise<void> {

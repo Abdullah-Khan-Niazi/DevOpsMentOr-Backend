@@ -2,8 +2,11 @@ import { execFileSync } from 'node:child_process';
 import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
 import dotenv from 'dotenv';
+import { EMAIL_TEMPLATE_DEFAULTS } from '../src/features/notifications/email/template-defaults';
 import {
   academyCourses,
+  achievements,
+  badges,
   categories,
   classAssignments,
   countries,
@@ -17,6 +20,7 @@ import {
   pool,
   rolePermissions,
   roles,
+  seasons,
   skills,
   systemSettings,
   tags,
@@ -33,6 +37,7 @@ import { redisClient } from '../src/app/cache/redis';
 import { ORG_CONSTANTS, ROLES } from '../src/shared/constants';
 import { env } from '../src/app/config';
 import { permissionDefinitions, rolePermissionMatrix } from './access-control';
+import { achievementSeeds, badgeSeeds, seasonSeeds } from './gamification-catalog';
 
 dotenv.config();
 
@@ -110,24 +115,96 @@ async function seedAccessControl(): Promise<Map<string, number>> {
 }
 
 export const skillCatalogSeeds = [
-  { skillName: 'Docker', category: 'containers' as const, description: 'Containerization and image lifecycle management.' },
-  { skillName: 'Kubernetes', category: 'containers' as const, description: 'Container orchestration, clusters and workloads.' },
-  { skillName: 'Terraform', category: 'automation' as const, description: 'Infrastructure as Code provisioning and state management.' },
-  { skillName: 'Ansible', category: 'automation' as const, description: 'Configuration management and automation playbooks.' },
-  { skillName: 'AWS', category: 'cloud' as const, description: 'Amazon Web Services core services and architecture.' },
-  { skillName: 'Microsoft Azure', category: 'cloud' as const, description: 'Azure core services and architecture.' },
-  { skillName: 'Google Cloud Platform', category: 'cloud' as const, description: 'GCP core services and architecture.' },
-  { skillName: 'Linux Administration', category: 'platform' as const, description: 'Linux system administration and troubleshooting.' },
-  { skillName: 'Shell Scripting', category: 'scripting' as const, description: 'Bash scripting for automation pipelines.' },
-  { skillName: 'Python Automation', category: 'scripting' as const, description: 'Python tooling and Boto3 automation.' },
-  { skillName: 'Prometheus & Grafana', category: 'observability' as const, description: 'Metrics collection, dashboards and alerting.' },
-  { skillName: 'Site Reliability Engineering', category: 'observability' as const, description: 'SLIs, SLOs, error budgets and reliability practice.' },
-  { skillName: 'CI/CD Pipelines', category: 'automation' as const, description: 'Continuous integration and delivery pipeline design.' },
-  { skillName: 'Jenkins', category: 'automation' as const, description: 'Jenkins pipeline automation and shared libraries.' },
-  { skillName: 'GitHub Actions', category: 'automation' as const, description: 'Workflow automation with GitHub Actions.' },
-  { skillName: 'GitOps', category: 'automation' as const, description: 'Declarative infrastructure delivery via Git.' },
-  { skillName: 'Policy as Code', category: 'governance' as const, description: 'Automated compliance and policy enforcement.' },
-  { skillName: 'Compliance Auditing', category: 'governance' as const, description: 'Audit-ready infrastructure and release practices.' },
+  {
+    skillName: 'Docker',
+    category: 'containers' as const,
+    description: 'Containerization and image lifecycle management.',
+  },
+  {
+    skillName: 'Kubernetes',
+    category: 'containers' as const,
+    description: 'Container orchestration, clusters and workloads.',
+  },
+  {
+    skillName: 'Terraform',
+    category: 'automation' as const,
+    description: 'Infrastructure as Code provisioning and state management.',
+  },
+  {
+    skillName: 'Ansible',
+    category: 'automation' as const,
+    description: 'Configuration management and automation playbooks.',
+  },
+  {
+    skillName: 'AWS',
+    category: 'cloud' as const,
+    description: 'Amazon Web Services core services and architecture.',
+  },
+  {
+    skillName: 'Microsoft Azure',
+    category: 'cloud' as const,
+    description: 'Azure core services and architecture.',
+  },
+  {
+    skillName: 'Google Cloud Platform',
+    category: 'cloud' as const,
+    description: 'GCP core services and architecture.',
+  },
+  {
+    skillName: 'Linux Administration',
+    category: 'platform' as const,
+    description: 'Linux system administration and troubleshooting.',
+  },
+  {
+    skillName: 'Shell Scripting',
+    category: 'scripting' as const,
+    description: 'Bash scripting for automation pipelines.',
+  },
+  {
+    skillName: 'Python Automation',
+    category: 'scripting' as const,
+    description: 'Python tooling and Boto3 automation.',
+  },
+  {
+    skillName: 'Prometheus & Grafana',
+    category: 'observability' as const,
+    description: 'Metrics collection, dashboards and alerting.',
+  },
+  {
+    skillName: 'Site Reliability Engineering',
+    category: 'observability' as const,
+    description: 'SLIs, SLOs, error budgets and reliability practice.',
+  },
+  {
+    skillName: 'CI/CD Pipelines',
+    category: 'automation' as const,
+    description: 'Continuous integration and delivery pipeline design.',
+  },
+  {
+    skillName: 'Jenkins',
+    category: 'automation' as const,
+    description: 'Jenkins pipeline automation and shared libraries.',
+  },
+  {
+    skillName: 'GitHub Actions',
+    category: 'automation' as const,
+    description: 'Workflow automation with GitHub Actions.',
+  },
+  {
+    skillName: 'GitOps',
+    category: 'automation' as const,
+    description: 'Declarative infrastructure delivery via Git.',
+  },
+  {
+    skillName: 'Policy as Code',
+    category: 'governance' as const,
+    description: 'Automated compliance and policy enforcement.',
+  },
+  {
+    skillName: 'Compliance Auditing',
+    category: 'governance' as const,
+    description: 'Audit-ready infrastructure and release practices.',
+  },
 ] as const;
 
 export const systemSettingSeeds = [
@@ -184,7 +261,14 @@ export const systemSettingSeeds = [
   {
     settingKey: 'reports.reason_categories',
     settingValue: {
-      value: ['spam', 'harassment', 'inappropriate_content', 'false_information', 'copyright_violation', 'other'],
+      value: [
+        'spam',
+        'harassment',
+        'inappropriate_content',
+        'false_information',
+        'copyright_violation',
+        'other',
+      ],
     },
     groupName: 'moderation',
     description: 'Allowed report reason categories for the report modal.',
@@ -203,36 +287,16 @@ export const systemSettingSeeds = [
  * F8 transactional email templates (SCR-F8-13). Placeholders follow the
  * `{{camelCase}}` convention consumed by the EmailAdapter substitution engine.
  */
-export const emailTemplateSeeds = [
-  {
-    templateKey: 'notification_generic',
-    name: 'Platform notification',
-    subject: '{{appName}} notification',
-    bodyHtml: '<p>Hi {{userName}},</p><p>{{message}}</p>',
-    bodyText: 'Hi {{userName}},\n\n{{message}}',
-    placeholders: ['{{userName}}', '{{message}}'],
-    isActive: true,
-  },
-  {
-    templateKey: 'event_registration_confirmation',
-    name: 'Event registration confirmation',
-    subject: 'You are registered for {{eventTitle}}',
-    bodyHtml:
-      '<p>Hi {{userName}},</p><p>Your registration for <strong>{{eventTitle}}</strong> is confirmed.</p><p>Starts: {{eventStart}}</p>',
-    bodyText: 'Hi {{userName}},\n\nYour registration for {{eventTitle}} is confirmed.\nStarts: {{eventStart}}',
-    placeholders: ['{{userName}}', '{{eventTitle}}', '{{eventStart}}'],
-    isActive: true,
-  },
-  {
-    templateKey: 'announcement_notice',
-    name: 'Announcement notice',
-    subject: '{{announcementTitle}}',
-    bodyHtml: '<p>Hi {{userName}},</p><p>{{announcementContent}}</p>',
-    bodyText: 'Hi {{userName}},\n\n{{announcementContent}}',
-    placeholders: ['{{userName}}', '{{announcementTitle}}', '{{announcementContent}}'],
-    isActive: true,
-  },
-] as const;
+/** Email catalog: the built-in templates live with the code so start-up and seeding share one source. */
+export const emailTemplateSeeds = EMAIL_TEMPLATE_DEFAULTS.map((d) => ({
+  templateKey: d.templateKey,
+  name: d.name,
+  subject: d.subject,
+  bodyHtml: d.bodyHtml,
+  bodyText: d.bodyText,
+  placeholders: d.placeholders,
+  isActive: true,
+}));
 
 async function seedSkillsCatalog(): Promise<void> {
   for (const seed of skillCatalogSeeds) {
@@ -281,12 +345,83 @@ async function seedEmailTemplates(): Promise<void> {
     if (existing) {
       continue;
     }
-    await db.insert(emailTemplates).values({ ...seed, placeholders: [...seed.placeholders] });
+    await db.insert(emailTemplates).values(seed);
   }
 
   const count = await db.$count(emailTemplates);
   // eslint-disable-next-line no-console
   console.log(`Email templates seeded (${count} rows).`);
+}
+
+/**
+ * Starter gamification catalog (idempotent): achievements keyed by name, badges
+ * by slug, seasons by season number. Without it nobody can ever unlock anything.
+ */
+async function seedGamificationCatalog(): Promise<void> {
+  const achievementIds = new Map<string, number>();
+  for (const seed of achievementSeeds) {
+    const existing = await db.query.achievements.findFirst({
+      where: eq(achievements.name, seed.name),
+    });
+    if (existing) {
+      achievementIds.set(seed.name, existing.achievementId);
+      continue;
+    }
+    const [inserted] = await db.insert(achievements).values({
+      name: seed.name,
+      description: seed.description,
+      pointsAwarded: seed.pointsAwarded,
+      triggerType: seed.triggerType,
+      triggerValue: seed.triggerValue,
+      isActive: true,
+    });
+    achievementIds.set(seed.name, inserted.insertId);
+  }
+
+  for (const seed of badgeSeeds) {
+    const existing = await db.query.badges.findFirst({ where: eq(badges.slug, seed.slug) });
+    if (existing) {
+      continue;
+    }
+    let criteria: { triggerType: string; triggerValue: Record<string, unknown> };
+    if (seed.criteria.triggerType === 'achievement_unlock') {
+      const achievementId = achievementIds.get(seed.criteria.achievementName);
+      if (achievementId === undefined) {
+        throw new Error(
+          `Badge ${seed.slug} references unknown achievement ${seed.criteria.achievementName}.`,
+        );
+      }
+      criteria = { triggerType: 'achievement_unlock', triggerValue: { achievementId } };
+    } else {
+      criteria = {
+        triggerType: seed.criteria.triggerType,
+        triggerValue: seed.criteria.triggerValue,
+      };
+    }
+    await db.insert(badges).values({
+      badgeName: seed.badgeName,
+      slug: seed.slug,
+      description: seed.description,
+      badgeType: seed.badgeType,
+      pointsRequired: seed.pointsRequired,
+      criteria,
+      isHidden: false,
+    });
+  }
+
+  for (const seed of seasonSeeds) {
+    const existing = await db.query.seasons.findFirst({
+      where: eq(seasons.seasonNumber, seed.seasonNumber),
+    });
+    if (!existing) {
+      await db.insert(seasons).values(seed);
+    }
+  }
+
+  // eslint-disable-next-line no-console
+  console.log(
+    `Gamification catalog seeded (${achievementSeeds.length} achievements, ${badgeSeeds.length} badges, ${seasonSeeds.length} season).`,
+  );
 }
 
 async function seedCountriesIfMissing(): Promise<void> {
@@ -323,14 +458,46 @@ const difficultyLevelSeeds = [
 ] as const;
 
 const categorySeeds = [
-  { name: 'Linux & Systems', slug: 'linux-systems', description: 'Operating systems, shell and platform fundamentals' },
-  { name: 'Version Control', slug: 'version-control', description: 'Git workflows, branching and collaboration' },
-  { name: 'Build & Package Management', slug: 'build-tools', description: 'Build systems, artefact management and packaging' },
-  { name: 'Cloud Platforms', slug: 'cloud-platforms', description: 'Cloud compute, networking and managed services' },
-  { name: 'Containers & Orchestration', slug: 'containers-orchestration', description: 'Docker, Kubernetes and workload scheduling' },
-  { name: 'CI/CD & Automation', slug: 'cicd-automation', description: 'Pipelines, configuration management and GitOps' },
-  { name: 'Infrastructure as Code', slug: 'infrastructure-as-code', description: 'Terraform, declarative provisioning and state' },
-  { name: 'Observability', slug: 'observability', description: 'Metrics, monitoring, alerting and SRE practice' },
+  {
+    name: 'Linux & Systems',
+    slug: 'linux-systems',
+    description: 'Operating systems, shell and platform fundamentals',
+  },
+  {
+    name: 'Version Control',
+    slug: 'version-control',
+    description: 'Git workflows, branching and collaboration',
+  },
+  {
+    name: 'Build & Package Management',
+    slug: 'build-tools',
+    description: 'Build systems, artefact management and packaging',
+  },
+  {
+    name: 'Cloud Platforms',
+    slug: 'cloud-platforms',
+    description: 'Cloud compute, networking and managed services',
+  },
+  {
+    name: 'Containers & Orchestration',
+    slug: 'containers-orchestration',
+    description: 'Docker, Kubernetes and workload scheduling',
+  },
+  {
+    name: 'CI/CD & Automation',
+    slug: 'cicd-automation',
+    description: 'Pipelines, configuration management and GitOps',
+  },
+  {
+    name: 'Infrastructure as Code',
+    slug: 'infrastructure-as-code',
+    description: 'Terraform, declarative provisioning and state',
+  },
+  {
+    name: 'Observability',
+    slug: 'observability',
+    description: 'Metrics, monitoring, alerting and SRE practice',
+  },
 ] as const;
 
 const tagSeeds = [
@@ -388,7 +555,9 @@ async function seedCurriculumCatalog(): Promise<void> {
   await seedClassAssignments(course.courseId);
 
   // eslint-disable-next-line no-console
-  console.log('Curriculum catalog seeded (difficulties, categories, tags, catalog track, 15 courses).');
+  console.log(
+    'Curriculum catalog seeded (difficulties, categories, tags, catalog track, 15 courses).',
+  );
 }
 
 /** Demo assignments: course C01 to Acme classes 1 and 2 (professor user 3). */
@@ -461,13 +630,7 @@ async function clearRedisCache(): Promise<void> {
   for (const pattern of patterns) {
     let cursor = '0';
     do {
-      const [nextCursor, keys] = await redisClient.scan(
-        cursor,
-        'MATCH',
-        pattern,
-        'COUNT',
-        500,
-      );
+      const [nextCursor, keys] = await redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
       cursor = nextCursor;
       if (keys.length > 0) {
         deleted += await redisClient.del(...keys);
@@ -750,15 +913,78 @@ async function seedOrganizationsClassesAndUsers(
   // compatibility with pre-membership read paths.
   const membershipJoinedAt = new Date('2026-08-01T00:00:00.000Z');
   await db.insert(organizationMemberships).values([
-    { organizationId: 1, userId: 2, role: 'org_admin', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 1, userId: 3, role: 'professor', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 1, userId: 4, role: 'professor', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 2, userId: 5, role: 'org_admin', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 2, userId: 6, role: 'professor', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 1, userId: 7, role: 'org_student', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 1, userId: 8, role: 'org_student', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 2, userId: 9, role: 'org_student', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
-    { organizationId: 2, userId: 10, role: 'org_student', status: 'active', isPrimary: true, joinedAt: membershipJoinedAt },
+    {
+      organizationId: 1,
+      userId: 2,
+      role: 'org_admin',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 1,
+      userId: 3,
+      role: 'professor',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 1,
+      userId: 4,
+      role: 'professor',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 2,
+      userId: 5,
+      role: 'org_admin',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 2,
+      userId: 6,
+      role: 'professor',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 1,
+      userId: 7,
+      role: 'org_student',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 1,
+      userId: 8,
+      role: 'org_student',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 2,
+      userId: 9,
+      role: 'org_student',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
+    {
+      organizationId: 2,
+      userId: 10,
+      role: 'org_student',
+      status: 'active',
+      isPrimary: true,
+      joinedAt: membershipJoinedAt,
+    },
   ]);
 
   const sampleSkills = await db.select({ skillId: skills.skillId }).from(skills).limit(3);
@@ -770,7 +996,12 @@ async function seedOrganizationsClassesAndUsers(
       yearsExperience: string;
       isVerified: boolean;
     }> = [];
-    for (const user of seedUsers) {
+    // Sample skills are for staff profiles only: a brand-new student or learner showing
+    // "advanced, 2.5 years, verified" skills they never earned is placeholder data users can see.
+    const skillStaffRoles: string[] = [ROLES.PLATFORM_ADMIN, ROLES.ORG_ADMIN, ROLES.PROFESSOR];
+    for (const user of seedUsers.filter((candidate) =>
+      skillStaffRoles.includes(candidate.roleName),
+    )) {
       for (const skill of sampleSkills) {
         skillRows.push({
           userId: user.userId,
@@ -879,16 +1110,26 @@ async function seedOrganizationsClassesAndUsers(
   console.log('Seeded fixed organizations, classes, rosters and accounts:');
   for (const user of seedUsers) {
     const orgLabel =
-      user.orgId === 1 ? 'Acme' : user.orgId === 2 ? 'Globex' : user.roleName === ROLES.GUEST ? 'Public' : 'Personal';
+      user.orgId === 1
+        ? 'Acme'
+        : user.orgId === 2
+          ? 'Globex'
+          : user.roleName === ROLES.GUEST
+            ? 'Public'
+            : 'Personal';
     // eslint-disable-next-line no-console
     console.log(
       `  ${String(user.userId).padStart(2, '0')}  ${user.roleName.padEnd(19)} ${user.email.padEnd(31)} ${orgLabel}`,
     );
   }
   // eslint-disable-next-line no-console
-  console.log('  Multi-class learners: student1@acme.local (classes 1, 2), student3@globex.local (classes 4, 5)');
+  console.log(
+    '  Multi-class learners: student1@acme.local (classes 1, 2), student3@globex.local (classes 4, 5)',
+  );
   // eslint-disable-next-line no-console
-  console.log('  Pending invitation: token "test-invite-token-cs401" for pending.student@acme.local (class 1)');
+  console.log(
+    '  Pending invitation: token "test-invite-token-cs401" for pending.student@acme.local (class 1)',
+  );
   if (env.NODE_ENV !== 'production') {
     // eslint-disable-next-line no-console
     console.log(`  Password for every account: ${seedPassword}`);
@@ -920,6 +1161,7 @@ async function main(): Promise<void> {
   const passwordHash = await bcrypt.hash(seedPassword, env.BCRYPT_SALT_ROUNDS);
   await seedOrganizationsClassesAndUsers(roleIds, passwordHash, seedPassword);
   await seedCurriculumCatalog();
+  await seedGamificationCatalog();
 
   // eslint-disable-next-line no-console
   console.log('Seed completed successfully.');

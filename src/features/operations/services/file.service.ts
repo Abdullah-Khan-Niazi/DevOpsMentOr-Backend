@@ -30,11 +30,7 @@ export const FILE_URL_TTL_SECONDS = 900;
 export interface FileServiceDeps {
   repo: Pick<
     IOperationsRepository,
-    | 'findFileById'
-    | 'listFiles'
-    | 'countFiles'
-    | 'insertDownload'
-    | 'incrementDownloadsCount'
+    'findFileById' | 'listFiles' | 'countFiles' | 'insertDownload' | 'incrementDownloadsCount'
   >;
   entitle: Pick<typeof entitlementService, 'getPlanTier'>;
 }
@@ -151,7 +147,10 @@ export class FileService {
   }
 
   /** OPS-44: admin file list. */
-  async list(page: number, limit: number): Promise<{ data: AdminFileDto[]; total: number; page: number }> {
+  async list(
+    page: number,
+    limit: number,
+  ): Promise<{ data: AdminFileDto[]; total: number; page: number }> {
     const [rows, total] = await Promise.all([
       this.deps.repo.listFiles((page - 1) * limit, limit),
       this.deps.repo.countFiles(),

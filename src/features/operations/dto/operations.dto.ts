@@ -104,6 +104,20 @@ export interface EmailTemplateDto {
   placeholders: string[] | null;
   isActive: boolean;
   updatedAt: string;
+  /** Sign-up, reset and invitation mail: cannot be switched off, must keep its required placeholders. */
+  critical: boolean;
+  /** Placeholders the HTML body must contain. */
+  requiredPlaceholders: string[];
+  /** What causes this email to be sent, for the editor. */
+  trigger: string | null;
+}
+
+/** Result of a test send to the acting admin. */
+export interface EmailTemplateTestSendDto {
+  templateId: number;
+  sentTo: string;
+  /** False in development without mail configured: the message is logged, not delivered. */
+  delivered: boolean;
 }
 
 /** OPS-37: rendered preview result. */

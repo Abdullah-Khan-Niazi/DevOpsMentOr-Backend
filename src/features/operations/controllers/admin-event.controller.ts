@@ -103,13 +103,16 @@ export class AdminEventController {
       ...(body.location !== undefined && { location: body.location }),
       ...(body.eventType !== undefined && { eventType: body.eventType }),
       ...(body.startTime !== undefined && { startTime: new Date(body.startTime) }),
-      ...(body.endTime !== undefined && { endTime: body.endTime === null ? null : new Date(body.endTime) }),
+      ...(body.endTime !== undefined && {
+        endTime: body.endTime === null ? null : new Date(body.endTime),
+      }),
       ...(body.timezone !== undefined && { timezone: body.timezone }),
       ...(body.maxAttendees !== undefined && { maxAttendees: body.maxAttendees }),
       ...(body.isFree !== undefined && { isFree: body.isFree }),
       ...(body.price !== undefined && { price: body.price }),
       ...(body.registrationDeadline !== undefined && {
-        registrationDeadline: body.registrationDeadline === null ? null : new Date(body.registrationDeadline),
+        registrationDeadline:
+          body.registrationDeadline === null ? null : new Date(body.registrationDeadline),
       }),
       ...(body.bannerUrl !== undefined && { bannerUrl: body.bannerUrl }),
       ...(body.isActive !== undefined && { isActive: body.isActive }),
