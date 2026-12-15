@@ -15,6 +15,7 @@ export type AwardKind =
   | 'lab_guess'
   | 'quiz_wrong'
   | 'quiz_guess'
+  | 'quiz_hint'
   | 'quiz_pass'
   | 'lesson'
   | 'module'
@@ -33,6 +34,7 @@ const KEYED_KINDS: ReadonlySet<AwardKind> = new Set<AwardKind>([
   'lab_guess',
   'quiz_wrong',
   'quiz_guess',
+  'quiz_hint',
   'quiz_pass',
   'lesson',
   'module',
@@ -57,6 +59,7 @@ export const awardKeys = {
   labGuess: (labId: number, stepId: string, logId: number) => `lab_guess:${labId}:${stepId}:${logId}`,
   quizWrong: (attemptId: number, questionId: number) => `quiz_wrong:${attemptId}:${questionId}`,
   quizGuess: (attemptId: number, questionId: number) => `quiz_guess:${attemptId}:${questionId}`,
+  quizHint: (attemptId: number, questionId: number) => `quiz_hint:${attemptId}:${questionId}`,
   quizPass: (quizId: number) => `quiz_pass:${quizId}`,
   achievement: (id: number) => `achievement:${id}`,
   badge: (id: number) => `badge:${id}`,

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   LeaderboardComputationJob,
   competitionRanks,
+  rankScores,
 } from '../../../src/features/gamification/jobs/leaderboard-computation.job';
 import { LeaderboardService } from '../../../src/features/gamification/services/leaderboard.service';
 
@@ -20,6 +21,13 @@ describe('competitionRanks (RANK semantics)', () => {
 
   it('returns no ranks for an empty board', () => {
     expect(competitionRanks([])).toEqual([]);
+  });
+});
+
+describe('rankScores (zero and negative points are unranked)', () => {
+  it('ranks only positive scores and leaves 0 / legacy negatives unranked', () => {
+    expect(rankScores([100, 90, 90, 0, 0])).toEqual([1, 2, 2, null, null]);
+    expect(rankScores([0, -8])).toEqual([null, null]);
   });
 });
 
@@ -131,5 +139,58 @@ describe('LeaderboardService.refreshUserTotals', () => {
     expect(repo.updateLeaderboardTotals).toHaveBeenCalledWith(7, expect.any(Object), tx);
     expect(repo.deleteOtherLeaderboardRows).toHaveBeenCalledWith(5, 7, tx);
     expect(repo.insertLeaderboard).not.toHaveBeenCalled();
+  });
+});
+
+describe('LeaderboardService.getGlobal live ranking (WB-11)', () => {
+  const row = (userId: number, totalPoints: number, globalRank: number | null) => ({
+    leaderboardId: userId,
+    userId,
+    fullName: `User ${userId}`,
+    displayName: null,
+    totalPoints,
+    globalRank,
+    countryRank: null,
+    countryCode: null,
+  });
+
+  it('returns the rows in the repository order and labels with the live rank, not a stale stored one', async () => {
+    // Totals were refreshed (143 XP) but the stored rank is stale (3): the board
+    // must still read 143 XP above 122 XP with ranks 2 and 3 from current points.
+    const repo = {
+      getGlobalLeaderboard: vi.fn().mockResolvedValue({
+        rows: [row(11, 849, 1), row(8, 143, 2), row(1, 122, 3)],
+        total: 3,
+      }),
+      findLeaderboardForUser: vi.fn().mockResolvedValue(row(8, 143, 3)),
+      countGlobalScoresAbove: vi.fn().mockResolvedValue(1),
+      findNextScoreAboveGlobal: vi.fn().mockResolvedValue(849),
+    };
+    const service = new LeaderboardService({ repo: repo as never, memberships: {} as never, award: {} as never });
+
+    const result = await service.getGlobal(1, 10, 8);
+
+    expect(result.items.map((item) => [item.userId, item.totalPoints, item.globalRank])).toEqual([
+      [11, 849, 1],
+      [8, 143, 2],
+      [1, 122, 3],
+    ]);
+    expect(repo.countGlobalScoresAbove).toHaveBeenCalledWith(143);
+    expect(result.viewerRank).toBe(2);
+    expect(result.viewerPoints).toBe(143);
+  });
+
+  it('leaves a viewer with no XP unranked without querying the board', async () => {
+    const repo = {
+      getGlobalLeaderboard: vi.fn().mockResolvedValue({ rows: [], total: 0 }),
+      findLeaderboardForUser: vi.fn().mockResolvedValue(row(5, 0, 4)),
+      countGlobalScoresAbove: vi.fn(),
+    };
+    const service = new LeaderboardService({ repo: repo as never, memberships: {} as never, award: {} as never });
+
+    const result = await service.getGlobal(1, 10, 5);
+
+    expect(result.viewerRank).toBeNull();
+    expect(repo.countGlobalScoresAbove).not.toHaveBeenCalled();
   });
 });

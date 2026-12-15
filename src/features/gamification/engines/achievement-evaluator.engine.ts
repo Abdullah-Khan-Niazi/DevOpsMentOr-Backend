@@ -76,6 +76,11 @@ export class AchievementEvaluator {
         unlocked = count !== null && snapshot.completedLabCount >= count;
         break;
       }
+      case 'lesson_completions': {
+        const count = readCount(achievement);
+        unlocked = count !== null && snapshot.completedLessonCount >= count;
+        break;
+      }
       case 'course_completions': {
         const count = readCount(achievement);
         unlocked = count !== null && snapshot.completedCourseCount >= count;

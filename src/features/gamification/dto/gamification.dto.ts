@@ -37,6 +37,11 @@ export interface BadgeDto {
   createdAt: string;
 }
 
+/** Admin badge catalog row: the public row plus the award rule, so the editor can pre-fill it. */
+export interface AdminBadgeDto extends BadgeDto {
+  criteria: BadgeCriteria | null;
+}
+
 /** Badge earned by the learner (GAM-01). Hidden badges are excluded. */
 export interface UserBadgeDto {
   badgeId: number;
@@ -53,6 +58,7 @@ export interface AchievementDto {
   description: string | null;
   pointsAwarded: number;
   triggerType: string | null;
+  triggerValue: Record<string, unknown> | null;
   isActive: boolean;
   createdAt: string;
 }

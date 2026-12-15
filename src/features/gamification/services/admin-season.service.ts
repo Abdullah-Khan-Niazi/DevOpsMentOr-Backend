@@ -1,4 +1,4 @@
-import { ConflictError, NotFoundError } from '../../../shared/errors';
+import { ConflictError, NotFoundError, ValidationError } from '../../../shared/errors';
 import type { GamificationRepository, SeasonRow } from '../repositories/gamification.repository';
 import { gamificationRepository } from '../repositories/gamification.repository';
 
@@ -98,6 +98,12 @@ export class AdminSeasonService {
     const startDate = input.startDate ?? season.startDate;
     const endDate = input.endDate ?? season.endDate;
     if (input.startDate !== undefined || input.endDate !== undefined) {
+      // The schema only compares dates sent together; moving one date alone can still invert the range.
+      if (endDate <= startDate) {
+        throw new ValidationError('endDate must be after startDate.', [
+          { path: 'endDate', message: 'endDate must be after startDate.' },
+        ]);
+      }
       await this.assertNoOverlap(startDate, endDate, seasonId);
     }
     const patch: Record<string, unknown> = {};

@@ -3,7 +3,11 @@ import { PERMISSIONS, ROLES } from '../../../shared/constants';
 import type { MembershipRepository } from '../../orgs/repositories/membership.repository';
 import { membershipRepository } from '../../orgs/repositories/membership.repository';
 import type { GamificationSummary, LeaderboardEntryDto } from '../dto/gamification.dto';
-import type { GamificationRepository, LeaderboardEntryLike, SeasonLeaderboardRow } from '../repositories/gamification.repository';
+import type {
+  GamificationRepository,
+  LeaderboardEntryLike,
+  SeasonLeaderboardRow,
+} from '../repositories/gamification.repository';
 import { gamificationRepository } from '../repositories/gamification.repository';
 import type { AwardService } from './award.service';
 import { awardService } from './award.service';
@@ -60,6 +64,7 @@ export interface LeaderboardServiceDeps {
         | 'findNextScoreAboveGlobal'
         | 'findNextScoreAboveCountry'
         | 'findNextScoreAboveSeason'
+        | 'countGlobalScoresAbove'
       >
     >;
   memberships: Pick<MembershipRepository, 'getRoleInOrg'>;
@@ -107,17 +112,35 @@ function toEntry(
   };
 }
 
-function withCohortRanks(rows: LeaderboardEntryLike[], previousGlobalRanks?: Map<number, number>): LeaderboardEntryDto[] {
+/** Competition rank from the number of users strictly ahead; no XP means unranked (null). */
+export async function liveRank(
+  points: number,
+  countAhead: () => Promise<number>,
+): Promise<number | null> {
+  return points > 0 ? (await countAhead()) + 1 : null;
+}
+
+function withCohortRanks(
+  rows: LeaderboardEntryLike[],
+  previousGlobalRanks?: Map<number, number>,
+): LeaderboardEntryDto[] {
   const sorted = [...rows].sort((a, b) => b.totalPoints - a.totalPoints || a.userId - b.userId);
   let lastRank = 0;
   return sorted.map((row, index) => {
-    const rank = index > 0 && row.totalPoints === sorted[index - 1].totalPoints ? lastRank : index + 1;
+    // No XP yet means no rank (same rule as the global board, where globalRank is null at 0 XP):
+    // a tie at #1 between learners who have done nothing would be a false standing.
+    if (row.totalPoints <= 0) return toEntry({ ...row, cohortRank: null }, previousGlobalRanks);
+    const rank =
+      index > 0 && row.totalPoints === sorted[index - 1].totalPoints ? lastRank : index + 1;
     lastRank = rank;
     return toEntry({ ...row, cohortRank: rank }, previousGlobalRanks);
   });
 }
 
-function cohortViewerStanding(entries: LeaderboardEntryDto[], viewerUserId: number): {
+function cohortViewerStanding(
+  entries: LeaderboardEntryDto[],
+  viewerUserId: number,
+): {
   viewerRank: number | null;
   viewerPoints: number | null;
   pointsToNextRank: number | null;
@@ -126,9 +149,7 @@ function cohortViewerStanding(entries: LeaderboardEntryDto[], viewerUserId: numb
   if (!viewer) {
     return { viewerRank: null, viewerPoints: null, pointsToNextRank: null };
   }
-  const higherScores = entries
-    .map((e) => e.totalPoints)
-    .filter((pts) => pts > viewer.totalPoints);
+  const higherScores = entries.map((e) => e.totalPoints).filter((pts) => pts > viewer.totalPoints);
   const nextAbove = higherScores.length > 0 ? Math.min(...higherScores) : null;
   return {
     viewerRank: viewer.cohortRank ?? null,
@@ -189,8 +210,16 @@ export class LeaderboardService {
       typeof this.deps.repo.findPreviousGlobalRanks === 'function'
         ? await this.deps.repo.findPreviousGlobalRanks(rows.map((r) => r.userId))
         : undefined;
-    const viewerRow = viewerUserId !== null ? await this.deps.repo.findLeaderboardForUser(viewerUserId) : null;
-    const viewerRank = viewerRow?.globalRank ?? null;
+    const viewerRow =
+      viewerUserId !== null ? await this.deps.repo.findLeaderboardForUser(viewerUserId) : null;
+    // Live rank from the current points: the stored rank only moves on the next job run.
+    const viewerRank = viewerRow
+      ? typeof this.deps.repo.countGlobalScoresAbove === 'function'
+        ? await liveRank(viewerRow.totalPoints, () =>
+            this.deps.repo.countGlobalScoresAbove!(viewerRow.totalPoints),
+          )
+        : (viewerRow.globalRank ?? null)
+      : null;
     const viewerPoints = viewerRow?.totalPoints ?? null;
     const nextScore =
       viewerRow && typeof this.deps.repo.findNextScoreAboveGlobal === 'function'
@@ -225,7 +254,8 @@ export class LeaderboardService {
       typeof this.deps.repo.findPreviousGlobalRanks === 'function'
         ? await this.deps.repo.findPreviousGlobalRanks(rows.map((r) => r.userId))
         : undefined;
-    const viewerRow = viewerUserId !== null ? await this.deps.repo.findLeaderboardForUser(viewerUserId) : null;
+    const viewerRow =
+      viewerUserId !== null ? await this.deps.repo.findLeaderboardForUser(viewerUserId) : null;
     const viewerRank = viewerRow?.countryRank ?? null;
     const viewerPoints = viewerRow?.totalPoints ?? null;
     const nextScore =
@@ -269,7 +299,15 @@ export class LeaderboardService {
         pointsToNextRank = nextScore !== null ? Math.max(0, nextScore - own.pointsEarned) : null;
       }
     }
-    return { items: rows.map(toSeasonEntry), total, page, limit, viewerRank, viewerPoints, pointsToNextRank };
+    return {
+      items: rows.map(toSeasonEntry),
+      total,
+      page,
+      limit,
+      viewerRank,
+      viewerPoints,
+      pointsToNextRank,
+    };
   }
 
   /** GAM-09: class-scoped leaderboard for the professor, org admin, or enrolled students of that class. */
@@ -294,7 +332,8 @@ export class LeaderboardService {
       const isClassOrgAdmin =
         !isProfessor &&
         cls.organizationId !== null &&
-        (await this.deps.memberships.getRoleInOrg(actor.userId, cls.organizationId)) === ROLES.ORG_ADMIN;
+        (await this.deps.memberships.getRoleInOrg(actor.userId, cls.organizationId)) ===
+          ROLES.ORG_ADMIN;
       const isEnrolledStudent =
         !isProfessor &&
         !isClassOrgAdmin &&
@@ -330,7 +369,9 @@ export class LeaderboardService {
       if (!(await this.deps.repo.organizationExists(orgId))) {
         throw new NotFoundError('Organization not found.');
       }
-    } else if ((await this.deps.memberships.getRoleInOrg(actor.userId, orgId)) !== ROLES.ORG_ADMIN) {
+    } else if (
+      (await this.deps.memberships.getRoleInOrg(actor.userId, orgId)) !== ROLES.ORG_ADMIN
+    ) {
       throw new ForbiddenError('You do not have access to this organization.');
     }
     const userIds = await this.deps.repo.listOrgMemberIds(orgId);
@@ -375,13 +416,14 @@ export class LeaderboardService {
 
   /** §02 forward hook: aggregate summary for F2 profile / F8 analytics. */
   async getGamificationSummary(userId: number): Promise<GamificationSummary> {
-    const [balance, leaderboard, badgeCount, achievementCount, certificateCount] = await Promise.all([
-      this.deps.repo.getBalance(userId),
-      this.deps.repo.findLeaderboardForUser(userId),
-      this.deps.repo.countUserBadges(userId),
-      this.deps.repo.countUserAchievements(userId),
-      this.deps.repo.countUserCertificates(userId),
-    ]);
+    const [balance, leaderboard, badgeCount, achievementCount, certificateCount] =
+      await Promise.all([
+        this.deps.repo.getBalance(userId),
+        this.deps.repo.findLeaderboardForUser(userId),
+        this.deps.repo.countUserBadges(userId),
+        this.deps.repo.countUserAchievements(userId),
+        this.deps.repo.countUserCertificates(userId),
+      ]);
     return {
       userId,
       totalPoints: balance.balance,

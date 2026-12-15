@@ -144,6 +144,22 @@ const activeUserFilter = and(
   isNull(users.deletedAt),
 );
 
+/** Leaderboard total clamped at 0: legacy rows may still hold a negative total. */
+const clampedLeaderboardPoints = sql<number>`GREATEST(${leaderboards.totalPoints}, 0)`;
+
+/**
+ * Live competition rank (SQL RANK(): ties share a rank) over the rows the query
+ * keeps, derived from the current points. The stored `global_rank` /
+ * `country_rank` columns only move on the next job run, so reads must not order
+ * or label by them: totals refresh immediately after every award. Zero-point
+ * users stay unranked (null), as in the job.
+ */
+const liveLeaderboardRank = sql<number | null>`CASE WHEN ${clampedLeaderboardPoints} > 0 THEN RANK() OVER (ORDER BY ${clampedLeaderboardPoints} DESC) ELSE NULL END`;
+
+function toRank(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value);
+}
+
 /**
  * F7 data access layer. Identity, class and org scopes are resolved on the
  * backend from `team_members` / `teams` / `organization_memberships`; the
@@ -377,7 +393,7 @@ export class GamificationRepository {
         .where(eq(pointsHistory.userId, userId)),
     ]);
     return {
-      balance: Number(balanceRows[0]?.value ?? 0),
+      balance: Math.max(0, Number(balanceRows[0]?.value ?? 0)),
       totalEarned: Number(earnedRows[0]?.value ?? 0),
     };
   }
@@ -435,10 +451,10 @@ export class GamificationRepository {
     return [...new Set([...ledgerRows, ...boardRows, ...completionRows].map((row) => row.userId))];
   }
 
-  /** Single-user total points (= SUM of every delta, penalties included). */
+  /** Single-user total points (= SUM of every delta, penalties included), floored at 0. */
   async sumPointsForUser(userId: number, tx: Executor = db): Promise<number> {
     const rows = await tx
-      .select({ value: sql<number>`COALESCE(SUM(${pointsHistory.pointsChange}), 0)` })
+      .select({ value: sql<number>`GREATEST(COALESCE(SUM(${pointsHistory.pointsChange}), 0), 0)` })
       .from(pointsHistory)
       .where(eq(pointsHistory.userId, userId));
     return Number(rows[0]?.value ?? 0);
@@ -467,7 +483,7 @@ export class GamificationRepository {
   /** Sum of a user's points earned within a season date window. */
   async sumPointsBetween(userId: number, startDate: string, endDate: string): Promise<number> {
     const rows = await db
-      .select({ value: sql<number>`COALESCE(SUM(${pointsHistory.pointsChange}), 0)` })
+      .select({ value: sql<number>`GREATEST(COALESCE(SUM(${pointsHistory.pointsChange}), 0), 0)` })
       .from(pointsHistory)
       .where(and(
         eq(pointsHistory.userId, userId),
@@ -491,7 +507,7 @@ export class GamificationRepository {
         sql`${pointsHistory.createdAt} >= ${startDate} AND ${pointsHistory.createdAt} < DATE_ADD(${endDate}, INTERVAL 1 DAY)`,
       ))
       .groupBy(pointsHistory.userId);
-    return new Map(rows.map((row) => [row.userId, row.value]));
+    return new Map(rows.map((row) => [row.userId, Math.max(0, Number(row.value))]));
   }
 
   /* ── Course completion checks (for certificate issuance) ─────────────── */
@@ -716,7 +732,8 @@ export class GamificationRepository {
       .where(eq(leaderboards.userId, userId))
       .orderBy(asc(leaderboards.leaderboardId))
       .limit(1);
-    return rows[0] ?? null;
+    // Legacy rows may still hold a negative total: clamp at read time.
+    return rows[0] ? { ...rows[0], totalPoints: Math.max(0, rows[0].totalPoints) } : null;
   }
 
   /**
@@ -777,13 +794,13 @@ export class GamificationRepository {
       .select({
         leaderboardId: leaderboards.leaderboardId,
         userId: leaderboards.userId,
-        totalPoints: leaderboards.totalPoints,
+        totalPoints: clampedLeaderboardPoints,
         globalRank: leaderboards.globalRank,
       })
       .from(leaderboards)
       .innerJoin(users, eq(users.userId, leaderboards.userId))
       .where(activeUserFilter)
-      .orderBy(desc(leaderboards.totalPoints), asc(leaderboards.userId));
+      .orderBy(desc(clampedLeaderboardPoints), asc(leaderboards.userId));
   }
 
   /** Active, non-banned leaderboard rows with user country, points desc (country rank assignment). */
@@ -799,14 +816,14 @@ export class GamificationRepository {
         leaderboardId: leaderboards.leaderboardId,
         userId: leaderboards.userId,
         countryId: userProfiles.countryId,
-        totalPoints: leaderboards.totalPoints,
+        totalPoints: clampedLeaderboardPoints,
         countryRank: leaderboards.countryRank,
       })
       .from(leaderboards)
       .innerJoin(users, eq(users.userId, leaderboards.userId))
       .innerJoin(userProfiles, eq(userProfiles.userId, leaderboards.userId))
       .where(and(isNotNull(userProfiles.countryId), activeUserFilter))
-      .orderBy(desc(leaderboards.totalPoints), asc(leaderboards.userId));
+      .orderBy(desc(clampedLeaderboardPoints), asc(leaderboards.userId));
     return rows.map((row) => ({ ...row, countryId: row.countryId as number }));
   }
 
@@ -866,6 +883,16 @@ export class GamificationRepository {
     return value === null || value === undefined ? null : Number(value);
   }
 
+  /** Active users with more (clamped) points than `points`: live global rank = this + 1. */
+  async countGlobalScoresAbove(points: number): Promise<number> {
+    const rows = await db
+      .select({ value: count() })
+      .from(leaderboards)
+      .innerJoin(users, eq(users.userId, leaderboards.userId))
+      .where(and(activeUserFilter, sql`${clampedLeaderboardPoints} > ${points}`));
+    return Number(rows[0]?.value ?? 0);
+  }
+
   /** Minimum points strictly above `currentPoints` within a specific country. */
   async findNextScoreAboveCountry(countryId: number, currentPoints: number): Promise<number | null> {
     const rows = await db
@@ -903,9 +930,9 @@ export class GamificationRepository {
           fullName: users.fullName,
           displayName: users.displayName,
           avatarUrl: users.avatarUrl,
-          totalPoints: leaderboards.totalPoints,
+          totalPoints: clampedLeaderboardPoints,
           courseCompletionsCount: leaderboards.courseCompletionsCount,
-          globalRank: leaderboards.globalRank,
+          globalRank: liveLeaderboardRank,
           countryRank: leaderboards.countryRank,
           countryCode: countries.countryCode,
         })
@@ -914,14 +941,9 @@ export class GamificationRepository {
         .leftJoin(userProfiles, eq(userProfiles.userId, leaderboards.userId))
         .leftJoin(countries, eq(countries.countryId, userProfiles.countryId))
         .where(activeUserFilter)
-        // Rows refreshed since the last job run carry a NULL rank: list them
-        // after the ranked ones (MySQL sorts NULL first in ASC).
-        .orderBy(
-          sql`${leaderboards.globalRank} IS NULL`,
-          asc(leaderboards.globalRank),
-          desc(leaderboards.totalPoints),
-          asc(leaderboards.userId),
-        )
+        // Order by current points (never by the stored rank, which is stale
+        // between job runs): rank 1 is always the highest XP.
+        .orderBy(desc(clampedLeaderboardPoints), asc(leaderboards.userId))
         .limit(limit)
         .offset((page - 1) * limit),
       db
@@ -930,7 +952,10 @@ export class GamificationRepository {
         .innerJoin(users, eq(users.userId, leaderboards.userId))
         .where(activeUserFilter),
     ]);
-    return { rows, total: totalRows[0]?.value ?? 0 };
+    return {
+      rows: rows.map((row) => ({ ...row, globalRank: toRank(row.globalRank) })),
+      total: totalRows[0]?.value ?? 0,
+    };
   }
 
   /** Paginated country-scoped leaderboard (excludes inactive/banned). */
@@ -948,10 +973,10 @@ export class GamificationRepository {
           fullName: users.fullName,
           displayName: users.displayName,
           avatarUrl: users.avatarUrl,
-          totalPoints: leaderboards.totalPoints,
+          totalPoints: clampedLeaderboardPoints,
           courseCompletionsCount: leaderboards.courseCompletionsCount,
           globalRank: leaderboards.globalRank,
-          countryRank: leaderboards.countryRank,
+          countryRank: liveLeaderboardRank,
           countryCode: countries.countryCode,
         })
         .from(leaderboards)
@@ -959,12 +984,7 @@ export class GamificationRepository {
         .innerJoin(userProfiles, eq(userProfiles.userId, leaderboards.userId))
         .innerJoin(countries, eq(countries.countryId, userProfiles.countryId))
         .where(whereCond)
-        .orderBy(
-          sql`${leaderboards.countryRank} IS NULL`,
-          asc(leaderboards.countryRank),
-          desc(leaderboards.totalPoints),
-          asc(leaderboards.userId),
-        )
+        .orderBy(desc(clampedLeaderboardPoints), asc(leaderboards.userId))
         .limit(limit)
         .offset((page - 1) * limit),
       db
@@ -974,7 +994,10 @@ export class GamificationRepository {
         .innerJoin(userProfiles, eq(userProfiles.userId, leaderboards.userId))
         .where(whereCond),
     ]);
-    return { rows, total: totalRows[0]?.value ?? 0 };
+    return {
+      rows: rows.map((row) => ({ ...row, countryRank: toRank(row.countryRank) })),
+      total: totalRows[0]?.value ?? 0,
+    };
   }
 
   /** Cohort leaderboard: LEFT JOINs `leaderboards` so 0-point members appear, excludes inactive/banned. */
@@ -990,7 +1013,7 @@ export class GamificationRepository {
         fullName: users.fullName,
         displayName: users.displayName,
         avatarUrl: users.avatarUrl,
-        totalPoints: sql<number>`COALESCE(${leaderboards.totalPoints}, 0)`,
+        totalPoints: sql<number>`GREATEST(COALESCE(${leaderboards.totalPoints}, 0), 0)`,
         courseCompletionsCount: sql<number>`COALESCE(${leaderboards.courseCompletionsCount}, 0)`,
         globalRank: leaderboards.globalRank,
         countryRank: leaderboards.countryRank,
@@ -1001,7 +1024,7 @@ export class GamificationRepository {
       .leftJoin(userProfiles, eq(userProfiles.userId, users.userId))
       .leftJoin(countries, eq(countries.countryId, userProfiles.countryId))
       .where(and(inArray(users.userId, userIds), activeUserFilter))
-      .orderBy(sql`COALESCE(${leaderboards.totalPoints}, 0) DESC`, asc(users.userId));
+      .orderBy(sql`GREATEST(COALESCE(${leaderboards.totalPoints}, 0), 0) DESC`, asc(users.userId));
   }
 
   async getCountryIdByCode(countryCode: string): Promise<number | null> {

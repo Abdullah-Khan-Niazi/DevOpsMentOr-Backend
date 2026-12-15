@@ -1,5 +1,5 @@
 import { NotFoundError } from '../../../shared/errors';
-import type { BadgeDto, BadgeType } from '../dto/gamification.dto';
+import type { AdminBadgeDto, BadgeCriteria, BadgeDto, BadgeType } from '../dto/gamification.dto';
 import type { BadgeRow, GamificationRepository } from '../repositories/gamification.repository';
 import { gamificationRepository } from '../repositories/gamification.repository';
 
@@ -25,6 +25,11 @@ function toDto(badge: BadgeRow): BadgeDto {
   };
 }
 
+/** Admin row: the public fields plus the stored award rule (never sent to learners). */
+export function toAdminBadgeDto(badge: BadgeRow): AdminBadgeDto {
+  return { ...toDto(badge), criteria: (badge.criteria as BadgeCriteria | null) ?? null };
+}
+
 /**
  * F7 badge catalog read service (GAM-02/03). Hidden badges are never returned
  * to learners (invariant 8); the admin variants include them.
@@ -46,9 +51,9 @@ export class BadgeService {
   }
 
   /** Admin catalog read (includes hidden badges). */
-  async listBadgesForAdmin(): Promise<BadgeDto[]> {
+  async listBadgesForAdmin(): Promise<AdminBadgeDto[]> {
     const rows = await this.deps.repo.listBadges(true);
-    return rows.map(toDto);
+    return rows.map(toAdminBadgeDto);
   }
 }
 

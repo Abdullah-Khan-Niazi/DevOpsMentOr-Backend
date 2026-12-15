@@ -17,4 +17,5 @@ export const CONTENT_DEFAULTS = {
   quizQuestionPoints: 10,
   quizWrongPenalty: 2,
   quizGuessPenalty: 5,
+  quizHintCost: 1,
 } as const;

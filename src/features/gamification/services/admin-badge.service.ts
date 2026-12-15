@@ -1,7 +1,8 @@
 import { ConflictError, NotFoundError } from '../../../shared/errors';
-import type { BadgeCriteria, BadgeDto, BadgeType } from '../dto/gamification.dto';
-import type { BadgeRow, GamificationRepository } from '../repositories/gamification.repository';
+import type { AdminBadgeDto, BadgeCriteria, BadgeType } from '../dto/gamification.dto';
+import type { GamificationRepository } from '../repositories/gamification.repository';
 import { gamificationRepository } from '../repositories/gamification.repository';
+import { toAdminBadgeDto } from './badge.service';
 
 export interface CreateBadgeInput {
   badgeName: string;
@@ -36,25 +37,11 @@ function defaultDeps(): AdminBadgeServiceDeps {
   return { repo: gamificationRepository };
 }
 
-function toDto(badge: BadgeRow): BadgeDto {
-  return {
-    badgeId: badge.badgeId,
-    badgeName: badge.badgeName,
-    slug: badge.slug,
-    description: badge.description,
-    badgeType: badge.badgeType as BadgeType,
-    iconUrl: badge.iconUrl,
-    pointsRequired: badge.pointsRequired,
-    isHidden: badge.isHidden,
-    createdAt: badge.createdAt.toISOString(),
-  };
-}
-
 /** GAM-15/16: platform-admin badge catalog management. */
 export class AdminBadgeService {
   constructor(private readonly deps: AdminBadgeServiceDeps = defaultDeps()) {}
 
-  async create(input: CreateBadgeInput): Promise<BadgeDto> {
+  async create(input: CreateBadgeInput): Promise<AdminBadgeDto> {
     await this.assertUnique(input.badgeName, input.slug);
     const badgeId = await this.deps.repo.insertBadge({
       badgeName: input.badgeName,
@@ -70,10 +57,10 @@ export class AdminBadgeService {
     if (!created) {
       throw new NotFoundError('Badge not found.');
     }
-    return toDto(created);
+    return toAdminBadgeDto(created);
   }
 
-  async update(badgeId: number, input: UpdateBadgeInput): Promise<BadgeDto> {
+  async update(badgeId: number, input: UpdateBadgeInput): Promise<AdminBadgeDto> {
     const badge = await this.deps.repo.findBadge(badgeId);
     if (!badge) {
       throw new NotFoundError('Badge not found.');
@@ -99,7 +86,7 @@ export class AdminBadgeService {
     if (!updated) {
       throw new NotFoundError('Badge not found.');
     }
-    return toDto(updated);
+    return toAdminBadgeDto(updated);
   }
 
   private async assertUnique(

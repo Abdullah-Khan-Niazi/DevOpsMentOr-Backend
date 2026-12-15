@@ -17,6 +17,7 @@ function toDto(achievement: AchievementRow): AchievementDto {
     description: achievement.description,
     pointsAwarded: achievement.pointsAwarded,
     triggerType: achievement.triggerType,
+    triggerValue: achievement.triggerValue,
     isActive: achievement.isActive,
     createdAt: achievement.createdAt.toISOString(),
   };

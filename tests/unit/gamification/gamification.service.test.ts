@@ -5,6 +5,7 @@ import { BadgeAwardEngine } from '../../../src/features/gamification/engines/bad
 import { GamificationEventHandler } from '../../../src/features/gamification/handlers/gamification-event.handler';
 import { LeaderboardComputationJob } from '../../../src/features/gamification/jobs/leaderboard-computation.job';
 import { AdminAchievementService } from '../../../src/features/gamification/services/admin-achievement.service';
+import { BadgeService } from '../../../src/features/gamification/services/badge.service';
 import { AdminBadgeService } from '../../../src/features/gamification/services/admin-badge.service';
 import { AdminCertificateService } from '../../../src/features/gamification/services/admin-certificate.service';
 import { AdminPointsService } from '../../../src/features/gamification/services/admin-points.service';
@@ -44,6 +45,12 @@ describe('AchievementEvaluator', () => {
     const none: LearnerProgressSnapshot = { ...snapshot, completedCourseIds: [], completedCourseCount: 0, courseProgressPct: 99 };
     expect(evaluate('course_completions', { count: 1 }, none)).toBe(false);
     expect(evaluate('course_completions', { count: 1 })).toBe(true);
+  });
+
+  it('lesson_completions compares the completed lesson count', () => {
+    expect(evaluate('lesson_completions', { count: 10 })).toBe(true);
+    expect(evaluate('lesson_completions', { count: 11 })).toBe(false);
+    expect(evaluate('lesson_completions', { count: 0 })).toBe(false);
   });
 
   it('evaluates streak_days against the current streak', () => {
@@ -431,6 +438,25 @@ describe('GamificationEventHandler', () => {
     vi.clearAllMocks();
   });
 
+  it('counts rewards credited earlier in the pass toward a later points_balance trigger', async () => {
+    repo.listActiveAchievements.mockResolvedValue([
+      { achievementId: 1, name: 'Quiz Rookie', pointsAwarded: 15, triggerType: 'quiz_pass_count', triggerValue: { count: 1 }, isActive: true },
+      { achievementId: 2, name: 'Century Club', pointsAwarded: 10, triggerType: 'points_balance', triggerValue: { balance: 100 }, isActive: true },
+    ]);
+    repo.hasUserAchievement.mockResolvedValue(false);
+    repo.getBalance.mockResolvedValue({ balance: 90, totalEarned: 90 });
+    const seenBalances: number[] = [];
+    evaluator.evaluate.mockImplementation((_snapshot, _achievement, context: { pointsBalance: number }) => {
+      seenBalances.push(context.pointsBalance);
+      return { unlocked: true, progressData: {} };
+    });
+
+    const result = await service.handleProgressSnapshot(snapshot);
+
+    expect(seenBalances).toEqual([90, 105]);
+    expect(result.achievementsUnlocked.map((item) => item.achievementId)).toEqual([1, 2]);
+  });
+
   it('unlocks achievements in a locked unit, credits points through the ledger key, then evaluates badges', async () => {
     repo.listActiveAchievements.mockResolvedValue([
       { achievementId: 1, name: 'First Lab', pointsAwarded: 20, triggerType: 'lab_complete_count', triggerValue: { count: 1 }, isActive: true },
@@ -582,6 +608,10 @@ describe('GamificationService.afterLearningEvent', () => {
       refreshUserTotals: vi.fn().mockResolvedValue({ totalPoints: 20, courseCompletionsCount: 0 }),
       getGamificationSummary: vi.fn(),
     };
+    const notifications = {
+      getPreferences: vi.fn().mockResolvedValue(undefined),
+      insertNotification: vi.fn().mockResolvedValue(1),
+    };
     const handler = new GamificationEventHandler({
       repo: repo as never,
       evaluator: achievementEvaluator,
@@ -594,8 +624,9 @@ describe('GamificationService.afterLearningEvent', () => {
       handler,
       leaderboard: leaderboard as never,
       certificates: certificates as never,
+      notifications: notifications as never,
     });
-    return { service, repo, award, certificates, leaderboard, issued };
+    return { service, repo, award, certificates, leaderboard, issued, notifications };
   }
 
   it('awards an achievement once: a second call writes no second ledger row', async () => {
@@ -608,6 +639,32 @@ describe('GamificationService.afterLearningEvent', () => {
     expect(second.achievementsUnlocked).toHaveLength(0);
     expect(award.apply).toHaveBeenCalledTimes(1);
     expect(award.apply).toHaveBeenCalledWith({ tx: true }, expect.objectContaining({ key: 'achievement:1' }));
+  });
+
+  it('writes one in-app notification per unlock and none on a repeat event', async () => {
+    const { service, notifications } = harness({ completedCourseIds: [] });
+
+    await service.afterLearningEvent(1);
+    await service.afterLearningEvent(1);
+
+    expect(notifications.insertNotification).toHaveBeenCalledTimes(1);
+    expect(notifications.insertNotification).toHaveBeenCalledWith(
+      1,
+      'achievement',
+      'Achievement unlocked',
+      expect.any(String),
+      '/achievements',
+      null,
+    );
+  });
+
+  it('a notification failure never breaks the learning event', async () => {
+    const { service, notifications } = harness({ completedCourseIds: [] });
+    notifications.insertNotification.mockRejectedValue(new Error('db down'));
+
+    await expect(service.afterLearningEvent(1)).resolves.toMatchObject({
+      achievementsUnlocked: [expect.objectContaining({ achievementId: 1 })],
+    });
   });
 
   it('issues certificates for completed courses without one and refreshes leaderboard totals last', async () => {
@@ -657,6 +714,52 @@ describe('AdminBadgeService', () => {
       pointsRequired: 10,
       isHidden: false,
     })).rejects.toBeInstanceOf(ConflictError);
+  });
+});
+
+describe('Badge catalog criteria exposure', () => {
+  const criteria = { triggerType: 'points_threshold', triggerValue: { points: 500 } };
+  const row = {
+    badgeId: 3,
+    badgeName: 'Five Hundred',
+    slug: 'five-hundred',
+    description: null,
+    badgeType: 'gold',
+    iconUrl: null,
+    pointsRequired: 0,
+    criteria,
+    isHidden: true,
+    createdAt: new Date('2026-01-01T00:00:00Z'),
+  };
+
+  it('admin list returns the award rule so the editor can pre-fill it', async () => {
+    const repo = { listBadges: vi.fn().mockResolvedValue([row]), findBadge: vi.fn() };
+    const [dto] = await new BadgeService({ repo: repo as never }).listBadgesForAdmin();
+    expect(repo.listBadges).toHaveBeenCalledWith(true);
+    expect(dto.criteria).toEqual(criteria);
+  });
+
+  it('admin list reports null criteria for manual badges', async () => {
+    const repo = { listBadges: vi.fn().mockResolvedValue([{ ...row, criteria: null }]), findBadge: vi.fn() };
+    const [dto] = await new BadgeService({ repo: repo as never }).listBadgesForAdmin();
+    expect(dto.criteria).toBeNull();
+  });
+
+  it('learner catalog never exposes criteria', async () => {
+    const repo = { listBadges: vi.fn().mockResolvedValue([{ ...row, isHidden: false }]), findBadge: vi.fn() };
+    const [dto] = await new BadgeService({ repo: repo as never }).listBadges();
+    expect(dto).not.toHaveProperty('criteria');
+  });
+
+  it('admin update echoes criteria back', async () => {
+    const repo = {
+      findBadge: vi.fn().mockResolvedValue(row),
+      findBadgeByName: vi.fn().mockResolvedValue(null),
+      findBadgeBySlug: vi.fn().mockResolvedValue(null),
+      updateBadge: vi.fn().mockResolvedValue(undefined),
+    };
+    const dto = await new AdminBadgeService({ repo: repo as never }).update(3, { description: 'x' });
+    expect(dto.criteria).toEqual(criteria);
   });
 });
 
@@ -724,6 +827,17 @@ describe('AdminSeasonService', () => {
     await expect(service.update(5, {
       content: [{ contentType: 'lab', contentId: 404, releaseOrder: 1, isReleased: true }],
     })).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it('rejects moving only the start date past the stored end date', async () => {
+    baseRepo.findSeason.mockResolvedValue({
+      seasonId: 5, seasonName: 'S1', seasonNumber: 1, description: null, bannerUrl: null,
+      startDate: '2026-01-01', endDate: '2026-03-31', isActive: true,
+    });
+    baseRepo.updateSeason.mockClear();
+    const service = new AdminSeasonService({ repo: baseRepo as never });
+    await expect(service.update(5, { startDate: '2026-04-15' })).rejects.toMatchObject({ statusCode: 422 });
+    expect(baseRepo.updateSeason).not.toHaveBeenCalled();
   });
 });
 
@@ -938,10 +1052,31 @@ describe('LeaderboardService', () => {
 
     const result = await service.getClass(5, actor);
 
-    expect(result.items.map((item) => item.cohortRank)).toEqual([1, 2]);
-    expect(result.viewerRank).toBe(2);
+    // A learner with no XP is unranked (same rule as globalRank), never tied for a place.
+    expect(result.items.map((item) => item.cohortRank)).toEqual([1, null]);
+    expect(result.viewerRank).toBeNull();
     expect(result.viewerPoints).toBe(0);
     expect(result.pointsToNextRank).toBe(250);
+  });
+
+  it('leaves every zero-XP classmate unranked instead of tying them all at #1', async () => {
+    const zero = { displayName: null, totalPoints: 0, globalRank: null, countryRank: null, countryCode: 'PK' };
+    const repo = {
+      findClass: vi.fn().mockResolvedValue({ classId: 5, className: 'CS-101', organizationId: 1 }),
+      isProfessorOfClass: vi.fn().mockResolvedValue(true),
+      listClassStudentIds: vi.fn().mockResolvedValue([3, 4]),
+      getLeaderboardForUsers: vi.fn().mockResolvedValue([
+        { leaderboardId: 0, userId: 3, username: 'a', fullName: 'A', ...zero },
+        { leaderboardId: 0, userId: 4, username: 'b', fullName: 'B', ...zero },
+      ]),
+    };
+    const memberships = { getRoleInOrg: vi.fn() };
+    const actor = { userId: 9, roles: ['professor'], permissions: ['gamification:class:read'] };
+    const service = new LeaderboardService({ repo: repo as never, memberships, award: {} as never });
+
+    const result = await service.getClass(5, actor);
+
+    expect(result.items.map((item) => item.cohortRank)).toEqual([null, null]);
   });
 
   it('returns viewer countryRank (not globalRank) and rank deltas in getByCountry', async () => {
