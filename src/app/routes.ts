@@ -12,7 +12,7 @@ import { adminProgressRouter, progressRouter } from '../features/progress';
 import { adminLabsRouter, labsRouter } from '../features/labs';
 import { adminGamificationRouter, gamificationRouter } from '../features/gamification';
 import { adminNotificationsRouter, notificationsRouter } from '../features/notifications';
-import { adminModerationRouter, communityRouter } from '../features/community';
+import { adminModerationRouter, communityRouter, orgModerationRouter } from '../features/community';
 import { adminOperationsRouter, operationsRouter } from '../features/operations';
 import { adminAnalyticsRouter, telemetryRouter } from '../features/analytics';
 import { billingRoutes } from '../features/billing';
@@ -26,6 +26,10 @@ export function registerRoutes(): Router {
   // Public beacon: mounted before the '/'-mounted routers whose router-level
   // `authenticate` would otherwise reject anonymous callers.
   router.use('/telemetry', telemetryRouter);
+  // Billing is mounted before the '/'-mounted routers (their router-level
+  // `authenticate` would 401 the public plan catalogue); every billing route
+  // except GET /billing/plans applies its own `authenticate`.
+  router.use('/billing', billingRoutes);
   router.use('/users', userRoutes);
   router.use('/skills', skillRoutes);
   router.use('/countries', countryRoutes);
@@ -35,6 +39,7 @@ export function registerRoutes(): Router {
   router.use('/permissions', permissionRoutes);
   router.use('/reports', reportRoutes);
   router.use('/dashboard', dashboardRoutes);
+  router.use('/', orgModerationRouter);
   router.use('/', orgRoutes);
   router.use('/curriculum', curriculumRoutes);
   router.use('/admin', adminCurriculumRoutes);
@@ -53,7 +58,6 @@ export function registerRoutes(): Router {
   router.use(operationsRouter);
   router.use('/admin', adminOperationsRouter);
   router.use('/admin', adminAnalyticsRouter);
-  router.use('/billing', billingRoutes);
 
   return router;
 }

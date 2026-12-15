@@ -71,7 +71,11 @@ describe('rateLimit middleware', () => {
     redisMock.state.exec.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     const next = vi.fn() as unknown as NextFunction;
 
-    await rateLimit({ scope: 'login', windowSeconds: 60, max: 10, failClosed: true })(ipRequest(), res, next);
+    await rateLimit({ scope: 'login', windowSeconds: 60, max: 10, failClosed: true })(
+      ipRequest(),
+      res,
+      next,
+    );
 
     const error = errorFrom(next);
     expect(error).toBeInstanceOf(AppError);
@@ -88,7 +92,11 @@ describe('rateLimit middleware', () => {
     ]);
     const next = vi.fn() as unknown as NextFunction;
 
-    await rateLimit({ scope: 'lab-check', windowSeconds: 60, max: 10, failClosed: true })(ipRequest(), res, next);
+    await rateLimit({ scope: 'lab-check', windowSeconds: 60, max: 10, failClosed: true })(
+      ipRequest(),
+      res,
+      next,
+    );
 
     expect(errorFrom(next).statusCode).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
   });
@@ -97,7 +105,11 @@ describe('rateLimit middleware', () => {
     redisMock.state.exec.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     const next = vi.fn() as unknown as NextFunction;
 
-    await rateLimit({ scope: 'community-reviews', windowSeconds: 60, max: 10 })(ipRequest(), res, next);
+    await rateLimit({ scope: 'community-reviews', windowSeconds: 60, max: 10 })(
+      ipRequest(),
+      res,
+      next,
+    );
 
     expect(next).toHaveBeenCalledWith();
   });
@@ -133,7 +145,11 @@ describe('rateLimit middleware', () => {
     redisMock.state.exec.mockResolvedValueOnce(counterResult(11, 42));
     const next = vi.fn() as unknown as NextFunction;
 
-    await rateLimit({ scope: 'login', windowSeconds: 60, max: 10, failClosed: true })(ipRequest(), res, next);
+    await rateLimit({ scope: 'login', windowSeconds: 60, max: 10, failClosed: true })(
+      ipRequest(),
+      res,
+      next,
+    );
 
     const error = errorFrom(next);
     expect(error.statusCode).toBe(HTTP_STATUS.TOO_MANY_REQUESTS);
@@ -144,7 +160,11 @@ describe('rateLimit middleware', () => {
     redisMock.state.exec.mockResolvedValueOnce(counterResult(1, 60));
     const next = vi.fn() as unknown as NextFunction;
 
-    await rateLimit({ scope: 'lab-check', windowSeconds: 60, max: 10, keyBy: 'user' })(userRequest('17'), res, next);
+    await rateLimit({ scope: 'lab-check', windowSeconds: 60, max: 10, keyBy: 'user' })(
+      userRequest('17'),
+      res,
+      next,
+    );
 
     expect(redisMock.state.calls[1]).toEqual(['incr', 'rate:lab-check:u:17']);
   });
@@ -171,5 +191,29 @@ describe('rateLimit middleware', () => {
 
     const keys = redisMock.state.calls.filter(([op]) => op === 'incr').map(([, key]) => key);
     expect(keys).toEqual(['rate:quiz-answer:u:1', 'rate:quiz-answer:u:2']);
+  });
+
+  it('keys on keyFn when it returns an identifier and falls back to IP otherwise', async () => {
+    redisMock.state.exec.mockResolvedValue(counterResult(1, 60));
+    const limiter = rateLimit({
+      scope: 'refresh',
+      windowSeconds: 60,
+      max: 120,
+      keyFn: (req) => (req.headers?.cookie ? 'rt:abc' : undefined),
+    });
+
+    await limiter(
+      { ip: '203.0.113.5', headers: { cookie: 'x=1' } } as unknown as Request,
+      res,
+      vi.fn() as unknown as NextFunction,
+    );
+    await limiter(
+      { ip: '203.0.113.5', headers: {} } as unknown as Request,
+      res,
+      vi.fn() as unknown as NextFunction,
+    );
+
+    const keys = redisMock.state.calls.filter(([op]) => op === 'incr').map(([, key]) => key);
+    expect(keys).toEqual(['rate:refresh:rt:abc', 'rate:refresh:ip:203.0.113.5']);
   });
 });

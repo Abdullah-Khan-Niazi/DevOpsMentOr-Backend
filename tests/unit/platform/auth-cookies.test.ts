@@ -101,18 +101,23 @@ describe('setAuthCookies', () => {
     setAuthCookies(res as unknown as Response, { refreshToken: 'r', refreshExpiresAt });
 
     const httpOnlyByName = Object.fromEntries(
-      vi.mocked(res.cookie).mock.calls.map(([name, , options]) => [
-        name,
-        (options as { httpOnly: boolean }).httpOnly,
-      ]),
+      vi
+        .mocked(res.cookie)
+        .mock.calls.map(([name, , options]) => [name, (options as { httpOnly: boolean }).httpOnly]),
     );
     expect(httpOnlyByName).toEqual({ dm_rt: true, dm_csrf: false });
   });
 
   it('returns a fresh base64url CSRF value of 32 random bytes on each call', () => {
     const res = fakeResponse();
-    const first = setAuthCookies(res as unknown as Response, { refreshToken: 'r', refreshExpiresAt });
-    const second = setAuthCookies(res as unknown as Response, { refreshToken: 'r', refreshExpiresAt });
+    const first = setAuthCookies(res as unknown as Response, {
+      refreshToken: 'r',
+      refreshExpiresAt,
+    });
+    const second = setAuthCookies(res as unknown as Response, {
+      refreshToken: 'r',
+      refreshExpiresAt,
+    });
 
     expect(first).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(second).toMatch(/^[A-Za-z0-9_-]{43}$/);

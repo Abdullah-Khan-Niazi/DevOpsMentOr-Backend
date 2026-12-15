@@ -38,9 +38,7 @@ describe('requireCsrf', () => {
   });
 
   it('rejects a request without Origin or Referer with CSRF_REJECTED', () => {
-    const next = runCsrf(
-      requestWith({ 'x-csrf-token': TOKEN, cookie: `dm_csrf=${TOKEN}` }),
-    );
+    const next = runCsrf(requestWith({ 'x-csrf-token': TOKEN, cookie: `dm_csrf=${TOKEN}` }));
 
     const error = errorFrom(next);
     expect(error).toBeInstanceOf(AppError);
@@ -92,9 +90,7 @@ describe('requireCsrf', () => {
   });
 
   it('rejects when the CSRF cookie is missing', () => {
-    const next = runCsrf(
-      requestWith({ origin: 'http://localhost:5173', 'x-csrf-token': TOKEN }),
-    );
+    const next = runCsrf(requestWith({ origin: 'http://localhost:5173', 'x-csrf-token': TOKEN }));
 
     expect(errorFrom(next).errors).toEqual([{ code: ERROR_CODES.CSRF_REJECTED }]);
   });

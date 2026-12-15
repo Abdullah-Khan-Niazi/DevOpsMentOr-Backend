@@ -24,6 +24,11 @@ interface RateLimitOptions {
    * no session is present the limiter falls back to the IP key.
    */
   keyBy?: 'ip' | 'user';
+  /**
+   * Custom budget owner. Returns the counter identifier (e.g. `rt:{hash}`) or
+   * `undefined` to fall back to the IP key. Takes precedence over `keyBy`.
+   */
+  keyFn?: (req: Request) => string | undefined;
 }
 
 /** Builds the counter identifier: `u:{userId}` or `ip:{ip}`. */
@@ -86,7 +91,7 @@ export function rateLimit(options: RateLimitOptions) {
   const keyBy = options.keyBy ?? 'ip';
 
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
-    const identifier = resolveIdentifier(req, keyBy);
+    const identifier = options.keyFn?.(req) ?? resolveIdentifier(req, keyBy);
 
     try {
       const key = cacheKeys.rateLimit(options.scope, identifier);

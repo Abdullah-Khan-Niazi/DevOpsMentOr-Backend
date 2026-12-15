@@ -98,6 +98,13 @@ export const AUDIT_ACTIONS = {
   DELETE_USER: 'delete_user',
   RESTORE_USER: 'restore_user',
   UPDATE_SETTING: 'update_setting',
+  // ─── platform admin completeness ─────────────────────────────────────────
+  UNPUBLISH_ANNOUNCEMENT: 'unpublish_announcement',
+  DELETE_ANNOUNCEMENT: 'delete_announcement',
+  DELETE_COUPON: 'delete_coupon',
+  REVOKE_PLATFORM_ADMIN: 'revoke_platform_admin',
+  CHANGE_PLATFORM_ADMIN_ROLE: 'change_platform_admin_role',
+  EXPORT_AUDIT_LOGS: 'export_audit_logs',
   // ─── F3 org / class admin mutations ─────────────────────────────────────
   CREATE_ORG: 'create_org',
   UPDATE_ORG: 'update_org',
@@ -141,6 +148,7 @@ export const AUDIT_ACTIONS = {
   CREATE_TRACK: 'create_track',
   UPDATE_TRACK: 'update_track',
   TERMINATE_INSTANCE: 'terminate_instance',
+  RESET_LAB_PROGRESS: 'reset_lab_progress',
   // ─── Curriculum item spine / lab spec / single track (overhaul) ──────────
   DELETE_COURSE: 'delete_course',
   ARCHIVE_COURSE: 'archive_course',
@@ -164,6 +172,7 @@ export const AUDIT_ACTIONS = {
   CREATE_ANNOUNCEMENT: 'create_announcement',
   UPDATE_ANNOUNCEMENT: 'update_announcement',
   PUBLISH_ANNOUNCEMENT: 'publish_announcement',
+  EMAIL_ANNOUNCEMENT: 'email_announcement',
   CREATE_EVENT: 'create_event',
   UPDATE_EVENT: 'update_event',
   DELETE_EVENT: 'delete_event',
@@ -171,6 +180,7 @@ export const AUDIT_ACTIONS = {
   DELETE_REVIEW: 'delete_review',
   PIN_COMMENT: 'pin_comment',
   HIDE_COMMENT: 'hide_comment',
+  REVIEW_REPORT: 'review_report',
   RESOLVE_REPORT: 'resolve_report',
   DISMISS_REPORT: 'dismiss_report',
   UPDATE_EMAIL_TEMPLATE: 'update_email_template',
@@ -180,6 +190,7 @@ export const AUDIT_ACTIONS = {
   ADJUST_SUBSCRIPTION: 'adjust_subscription',
   CREATE_COUPON: 'create_coupon',
   UPDATE_COUPON: 'update_coupon',
+  UPDATE_PLAN: 'update_plan',
 } as const;
 
 /**

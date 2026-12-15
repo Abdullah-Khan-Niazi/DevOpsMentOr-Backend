@@ -5,12 +5,20 @@ import { connectDatabase, disconnectDatabase } from './database';
 import { connectRedis, disconnectRedis } from './cache/redis';
 import { labTtlMonitorJob } from '../features/labs';
 import { leaderboardComputationJob } from '../features/gamification';
-import { subscriptionExpiryJob } from '../features/billing';
+import { planService, subscriptionExpiryJob } from '../features/billing';
+import { emailAdapter } from '../features/notifications';
 import { startObservability, stopObservability } from '../shared/observability';
 
 export async function startServer(): Promise<void> {
   await connectDatabase();
   await connectRedis();
+  // Pricing, entitlements and seat limits read the plan catalog synchronously: load it before accepting requests.
+  await planService.start();
+  // Every platform email is a database template: make sure the built-in catalog exists.
+  const mail = await emailAdapter.syncDefaults();
+  if (mail.inserted || mail.upgraded) {
+    logger.info(mail, 'Email template catalog synchronised');
+  }
 
   const app = createApp();
   const server = app.listen(env.PORT, () => {
@@ -29,6 +37,7 @@ export async function startServer(): Promise<void> {
     labTtlMonitorJob.stop();
     leaderboardComputationJob.stop();
     subscriptionExpiryJob.stop();
+    planService.stop();
     server.close(() => {
       void (async () => {
         await stopObservability().catch(() => undefined);
