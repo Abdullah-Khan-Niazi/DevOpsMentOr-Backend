@@ -382,6 +382,16 @@ orgRoutes.post(
 );
 
 orgRoutes.post(
+  '/org/classes/:classId/invitations/:invitationId/revoke',
+  authenticate,
+  authorizeAnyPermissions(PERMISSIONS.CLASS_STUDENTS_INVITE, PERMISSIONS.ORG_STUDENTS_INVITE),
+  orgInviteLimiter,
+  validateRequest(classAndInvitationParamSchema, 'params'),
+  requireClassStaffFromParams(),
+  asyncHandler((req, res) => classController.revokeInvitation(req, res)),
+);
+
+orgRoutes.post(
   '/org/classes/:classId/students/import',
   authenticate,
   authorizeAnyPermissions(PERMISSIONS.CLASS_STUDENTS_INVITE, PERMISSIONS.ORG_STUDENTS_INVITE),

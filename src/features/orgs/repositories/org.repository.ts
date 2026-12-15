@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gte, inArray, isNotNull, like, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, like, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import {
   organizationMemberships,
@@ -194,6 +194,31 @@ export class OrgRepository implements IOrgRepository {
     const org = orgRows[0];
     if (!org) {
       return null;
+    }
+
+    // Memberships are the source of truth (earliest active org admin first); the legacy
+    // user-settings pointer below only covers rows that were never backfilled. Without this
+    // the platform admin saw "no admin" for every organization that has a membership row.
+    const membershipAdmin = await db
+      .select({ userId: users.userId, email: users.email })
+      .from(organizationMemberships)
+      .innerJoin(users, eq(users.userId, organizationMemberships.userId))
+      .where(
+        and(
+          eq(organizationMemberships.organizationId, orgId),
+          eq(organizationMemberships.role, 'org_admin'),
+          eq(organizationMemberships.status, 'active'),
+          isNull(users.deletedAt),
+        ),
+      )
+      .orderBy(asc(organizationMemberships.joinedAt), asc(organizationMemberships.membershipId))
+      .limit(1);
+    if (membershipAdmin[0]) {
+      return {
+        ...toDto(org),
+        adminUserId: membershipAdmin[0].userId,
+        adminEmail: membershipAdmin[0].email,
+      };
     }
 
     // Scope the lookup in SQL. Filtering the first 10 global org admins in

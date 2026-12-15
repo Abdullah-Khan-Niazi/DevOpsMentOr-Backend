@@ -95,7 +95,12 @@ export class OrgController {
 
   async inviteProfessor(req: Request, res: Response): Promise<Response> {
     const orgId = await orgService.resolveScopedOrg(userIdFrom(req));
-    const invitation = await orgService.inviteProfessor(actorFrom(req), orgId, req.body.email);
+    const invitation = await orgService.inviteProfessor(
+      actorFrom(req),
+      orgId,
+      req.body.email,
+      req.body.classIds,
+    );
     return sendSuccess(res, invitation, 'Professor invited successfully.', HTTP_STATUS.CREATED);
   }
 
@@ -275,6 +280,15 @@ export class ClassController {
       Number(req.params.invitationId),
     );
     return sendSuccess(res, result, 'Invitation resent successfully.');
+  }
+
+  async revokeInvitation(req: Request, res: Response): Promise<Response> {
+    const result = await classService.revokeInvitation(
+      actorFrom(req),
+      Number(req.params.classId),
+      Number(req.params.invitationId),
+    );
+    return sendSuccess(res, result, 'Invitation revoked.');
   }
 
   async importStudents(req: Request, res: Response): Promise<Response> {

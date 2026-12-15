@@ -46,7 +46,8 @@ export interface IInvitationRepository {
     invitationId: number,
     data: { token?: string; expiresAt?: Date; status?: InvitationStatus },
   ): Promise<void>;
-  markAccepted(invitationId: number, userId: number): Promise<void>;
+  /** Claims a pending invitation. Resolves false when it was no longer pending (lost a race). */
+  markAccepted(invitationId: number, userId: number): Promise<boolean | void>;
   listByClass(classId: number, page: number, pageSize: number): Promise<InvitationPage>;
 }
 
@@ -120,11 +121,14 @@ export class InvitationRepository implements IInvitationRepository {
       .where(eq(teamInvitations.invitationId, invitationId));
   }
 
-  async markAccepted(invitationId: number, userId: number): Promise<void> {
-    await db
+  async markAccepted(invitationId: number, userId: number): Promise<boolean> {
+    const result = await db
       .update(teamInvitations)
       .set({ status: 'accepted', inviteeUserId: userId, acceptedAt: new Date() })
-      .where(eq(teamInvitations.invitationId, invitationId));
+      .where(
+        and(eq(teamInvitations.invitationId, invitationId), eq(teamInvitations.status, 'pending')),
+      );
+    return (result[0]?.affectedRows ?? 0) > 0;
   }
 
   async listByClass(classId: number, page: number, pageSize: number): Promise<InvitationPage> {
@@ -147,7 +151,9 @@ export class InvitationRepository implements IInvitationRepository {
       data: rows.map((row) => ({
         invitationId: row.invitationId,
         inviteeEmail: row.inviteeEmail,
-        status: row.status,
+        // A pending row past its expiry is shown as expired (the column is never rewritten).
+        status:
+          row.status === 'pending' && row.expiresAt.getTime() < Date.now() ? 'expired' : row.status,
         createdAt: row.createdAt.toISOString(),
         expiresAt: row.expiresAt.toISOString(),
       })),

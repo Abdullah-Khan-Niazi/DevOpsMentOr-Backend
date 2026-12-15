@@ -13,7 +13,6 @@ import {
   teamMembers,
   teams,
   userProfiles,
-  userProgress,
   userRoles,
   users,
   userSettings,
@@ -50,7 +49,7 @@ import { classRepository } from '../repositories/class.repository';
 import { invitationRepository } from '../repositories/invitation.repository';
 import { orgRepository, orgScopeRepository } from '../repositories/org.repository';
 import { membershipRepository } from '../repositories/membership.repository';
-import { bindProfessorInviteOrg } from './professor-invite-binding';
+import { bindProfessorInviteClasses, bindProfessorInviteOrg } from './professor-invite-binding';
 import { teamMemberRepository } from '../repositories/team-member.repository';
 
 export interface OrgServiceDeps {
@@ -62,7 +61,26 @@ export interface OrgServiceDeps {
   invitations: typeof invitationRepository;
   email: typeof emailService;
   audit: typeof auditLogService;
+  /** Progress source of truth (same numbers as the class roster and org student progress). */
+  progress?: OrgProgressSource;
 }
+
+/** The slice of ProgressService org views read; loaded lazily (progress already imports orgs). */
+export interface OrgProgressSource {
+  getOrgModulesDone(orgId: number, userIds: number[]): Promise<Map<number, number>>;
+  getClassAverageProgress(classId: number): Promise<number | null>;
+}
+
+const lazyProgressSource: OrgProgressSource = {
+  async getOrgModulesDone(orgId, userIds) {
+    const { progressService } = await import('../../progress/services/ProgressService');
+    return progressService.getOrgModulesDone(orgId, userIds);
+  },
+  async getClassAverageProgress(classId) {
+    const { progressService } = await import('../../progress/services/ProgressService');
+    return progressService.getClassAverageProgress(classId);
+  },
+};
 
 function defaultDeps(): OrgServiceDeps {
   return {
@@ -74,6 +92,7 @@ function defaultDeps(): OrgServiceDeps {
     invitations: invitationRepository,
     email: emailService,
     audit: auditLogService,
+    progress: lazyProgressSource,
   };
 }
 
@@ -425,7 +444,12 @@ export class OrgService {
   }
 
   /** ORG-09: professor invite anchored to the org sentinel team. */
-  async inviteProfessor(actor: OrgActor, orgId: number, email: string): Promise<InvitationDto> {
+  async inviteProfessor(
+    actor: OrgActor,
+    orgId: number,
+    email: string,
+    classIds: number[] = [],
+  ): Promise<InvitationDto> {
     const normalized = email.trim().toLowerCase();
     if (!(await this.deps.orgs.findById(orgId))) {
       throw new NotFoundError('Organization not found.');
@@ -457,6 +481,16 @@ export class OrgService {
       throw new ConflictError('A pending professor invitation already exists for this email.');
     }
 
+    // Only classes of THIS organization can be pre-assigned.
+    const assignableClassIds: number[] = [];
+    for (const classId of Array.from(new Set(classIds))) {
+      const cls = await this.deps.classes.findById(classId);
+      if (!cls || cls.organizationId !== orgId) {
+        throw new BadRequestError('Choose classes that belong to this organization.');
+      }
+      assignableClassIds.push(classId);
+    }
+
     const token = randomUUID();
     const expiresAt = new Date(Date.now() + ORG_CONSTANTS.INVITE_TTL_SECONDS * 1000);
     // Bind the invite to THIS organization: sentinel-team rows carry no org,
@@ -466,10 +500,27 @@ export class OrgService {
     await bindProfessorInviteOrg(token, orgId).catch((err: unknown) =>
       logger.warn({ err, orgId }, 'Professor invite org binding failed'),
     );
+    await bindProfessorInviteClasses(token, assignableClassIds).catch((err: unknown) =>
+      logger.warn({ err, orgId }, 'Professor invite class binding failed'),
+    );
     await this.deps.invitations.insertMany([
       { teamId: sentinelTeamId, inviterId: actor.userId, inviteeEmail: normalized, token, expiresAt },
     ]);
-    await this.deps.email.sendInvitationEmail(normalized, buildInviteUrl(token), token);
+    const inviter = await this.deps.orgs.findUserById(actor.userId).catch(() => null);
+    const org = await this.deps.orgs.findById(orgId).catch(() => null);
+    let emailDelivered = true;
+    try {
+      await this.deps.email.sendInvitationEmail(normalized, buildInviteUrl(token), token, {
+        inviterName: inviter?.fullName ?? null,
+        organizationName: org?.name ?? null,
+        roleLabel: 'a professor',
+        expiresAt,
+      });
+    } catch (err) {
+      // The invitation row already exists; do not fail the request on a mail outage.
+      emailDelivered = false;
+      logger.warn({ err, orgId, email: normalized }, 'Professor invitation email not delivered');
+    }
 
     crashAudit(this.deps.audit, actor, AUDIT_ACTIONS.INVITE_PROFESSOR, 'organization', orgId, { email: normalized });
 
@@ -479,6 +530,7 @@ export class OrgService {
       status: 'pending',
       createdAt: new Date().toISOString(),
       expiresAt: expiresAt.toISOString(),
+      emailDelivered,
     };
   }
 
@@ -655,8 +707,20 @@ export class OrgService {
 
     await redisClient.set(`org_admin_invite:${token}`, payload, 'EX', 72 * 3600);
 
-    const inviteUrl = `${env.FRONTEND_URL}/admin/organizations/accept-admin?token=${token}&orgId=${orgId}`;
-    await this.deps.email.sendInvitationEmail(targetEmail, inviteUrl, token);
+    // One landing page for every invitation: it explains the offer, then lets the
+    // invitee sign in or register with the invited address before accepting.
+    const inviteUrl = `${env.FRONTEND_URL}/enroll/accept?token=${token}`;
+    const inviter = await this.deps.orgs.findUserById(actor.userId).catch(() => null);
+    try {
+      await this.deps.email.sendInvitationEmail(targetEmail, inviteUrl, token, {
+        inviterName: inviter?.fullName ?? null,
+        organizationName: org.name,
+        roleLabel: 'an organization administrator',
+        expiresAt: new Date(Date.now() + 72 * 3600 * 1000),
+      });
+    } catch (err) {
+      logger.warn({ err, orgId, email: targetEmail }, 'Organization admin invitation email not delivered');
+    }
 
     crashAudit(this.deps.audit, actor, AUDIT_ACTIONS.ASSIGN_ORG_ADMIN, 'organization', orgId, {
       targetEmail,
@@ -1087,19 +1151,10 @@ export class OrgService {
       }
     }
 
-    const progressRows = await db
-      .select({
-        userId: userProgress.userId,
-        completedCount: sql<number>`count(*)`.as('completed_count'),
-      })
-      .from(userProgress)
-      .where(and(inArray(userProgress.userId, userIds), eq(userProgress.isCompleted, true)))
-      .groupBy(userProgress.userId);
-
-    const progressMap = new Map<number, number>();
-    for (const p of progressRows) {
-      progressMap.set(p.userId, Number(p.completedCount) || 0);
-    }
+    // Modules fully completed in the org's course: one source with the class and org progress rows.
+    const progressMap = this.deps.progress
+      ? await this.deps.progress.getOrgModulesDone(orgId, userIds)
+      : new Map<number, number>();
 
     return userRows.map((u) => {
       let role: 'org_admin' | 'professor' | 'org_student' =
@@ -1299,10 +1354,7 @@ export class OrgService {
       leaderboard.sort((a, b) => b.totalScore - a.totalScore);
     }
 
-    const totalStudents = rosterData.data.length;
-    const avgProgress = totalStudents > 0
-      ? Math.min(100, Math.round((leaderboard.reduce((acc, s) => acc + s.completedModules, 0) / (totalStudents * 5)) * 100))
-      : 0;
+    const avgProgress = (await this.deps.progress?.getClassAverageProgress(classId)) ?? 0;
 
     return {
       detail: {

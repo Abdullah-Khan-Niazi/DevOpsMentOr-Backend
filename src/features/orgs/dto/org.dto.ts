@@ -131,6 +131,8 @@ export interface InvitationDto {
   status: 'pending' | 'accepted' | 'declined' | 'expired';
   createdAt: string;
   expiresAt: string;
+  /** False when the invitation exists but its email could not be delivered. */
+  emailDelivered?: boolean;
 }
 
 /** CLS-07 invite response */
@@ -138,8 +140,10 @@ export interface InviteStudentsResultDto {
   invited: string[];
   skipped: Array<{
     email: string;
-    reason: 'domain_mismatch' | 'already_enrolled' | 'invite_pending';
+    reason: 'domain_mismatch' | 'already_enrolled' | 'invite_pending' | 'staff_member';
   }>;
+  /** Invitations that were created but whose email could not be delivered (resend them later). */
+  undelivered: string[];
 }
 
 /** CLS-08 import response */
@@ -150,18 +154,27 @@ export interface ImportSummaryDto {
 }
 
 /** ENR-01 public token validation */
+export type InviteKind = 'class' | 'professor' | 'org_admin' | 'org_student' | 'learner';
+
 export interface InvitePreviewDto {
-  kind: 'class' | 'professor';
+  kind: InviteKind;
   inviteeEmail: string;
   className: string | null;
   organizationName: string;
+  /** Who sent the invitation (display name), when still known. */
+  inviterName: string | null;
+  /** True when the invited address already has an account (sign in instead of register). */
+  accountExists: boolean;
+  /** pending | accepted | expired | revoked */
   status: string;
   expiresAt: string;
 }
 
 /** ENR-02 accept response */
 export interface EnrollmentAcceptedDto {
-  kind: 'class' | 'professor';
+  kind: InviteKind;
+  /** Set for class invitations so the client can open that class directly. */
+  classId?: number;
   className: string | null;
   organizationName: string;
 }

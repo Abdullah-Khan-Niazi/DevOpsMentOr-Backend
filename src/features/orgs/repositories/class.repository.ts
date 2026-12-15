@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, like, or } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like, or, sql } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import { teamMembers, teams, users } from '../../../app/database/schema';
 import { getSkipTake } from '../../../shared/utils';
@@ -249,9 +249,10 @@ export class ClassRepository implements IClassRepository {
     return rows[0]?.value ?? 0;
   }
 
+  /** Distinct professors: one teaching two cohorts is still one professor. */
   async findProfessorCount(orgId: number): Promise<number> {
     const rows = await db
-      .select({ value: count() })
+      .select({ value: sql<number>`COUNT(DISTINCT ${teamMembers.userId})` })
       .from(teamMembers)
       .innerJoin(teams, eq(teams.teamId, teamMembers.teamId))
       .where(and(
@@ -259,7 +260,7 @@ export class ClassRepository implements IClassRepository {
         inArray(teamMembers.role, [...PROFESSOR_ROLES]),
         eq(teamMembers.isActive, true),
       ));
-    return rows[0]?.value ?? 0;
+    return Number(rows[0]?.value ?? 0);
   }
 }
 

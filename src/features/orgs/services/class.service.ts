@@ -33,9 +33,12 @@ import { membershipRepository, type IMembershipRepository } from '../repositorie
 import { orgRepository, orgScopeRepository, type IOrgRepository, type IOrgScopeRepository } from '../repositories/org.repository';
 import { teamMemberRepository, type ITeamMemberRepository } from '../repositories/team-member.repository';
 import {
+  clearProfessorInviteClasses,
   clearProfessorInviteOrg,
+  readProfessorInviteClasses,
   readProfessorInviteOrg,
 } from './professor-invite-binding';
+import { linkInviteService, readLinkInvite } from './link-invite.service';
 
 const CSV_MIME_TYPES = new Set(['text/csv', 'application/csv', 'application/vnd.ms-excel', 'text/plain']);
 const emailSchema = z.string().email();
@@ -587,11 +590,15 @@ export class ClassService {
       expiresAt: newExpiresAt,
     });
 
-    await this.deps.email.sendInvitationEmail(
-      invitation.inviteeEmail,
-      buildInviteUrl(newToken),
-      newToken,
-    );
+    const failed = await this.deliverInvitations(actor, classId, [
+      { inviteeEmail: invitation.inviteeEmail, token: newToken, expiresAt: newExpiresAt },
+    ]);
+    if (failed.length > 0) {
+      throw new AppError(
+        'The invitation was renewed but the email could not be delivered right now. Try Resend again in a minute.',
+        HTTP_STATUS.SERVICE_UNAVAILABLE,
+      );
+    }
 
     crashAudit(this.deps.audit, actor, AUDIT_ACTIONS.INVITE_STUDENTS, 'team', classId, {
       resend: true,
@@ -666,6 +673,10 @@ export class ClassService {
   async previewInvitation(token: string): Promise<InvitePreviewDto> {
     const invitation = await this.deps.invitations.findByToken(token);
     if (!invitation) {
+      const link = await readLinkInvite(token);
+      if (link) {
+        return linkInviteService.preview(link);
+      }
       throw new NotFoundError('Invitation not found.');
     }
 
@@ -691,21 +702,68 @@ export class ClassService {
       organizationName = (await this.orgName(orgId)) ?? '';
     }
 
+    const inviter = await this.deps.orgs.findUserById(invitation.inviterId);
+    const existing = await this.deps.orgs.findUserByEmail(invitation.inviteeEmail);
+    // 'declined' is how a withdrawn invitation is stored (the status enum has no 'revoked').
+    const status =
+      invitation.status === 'declined'
+        ? 'revoked'
+        : invitation.status === 'pending' && expired
+          ? 'expired'
+          : invitation.status;
+
     return {
       kind,
       inviteeEmail: invitation.inviteeEmail,
       className,
       organizationName,
-      status: expired ? 'expired' : invitation.status,
+      inviterName: inviter?.fullName?.trim() || null,
+      accountExists: Boolean(existing),
+      status,
       expiresAt: invitation.expiresAt.toISOString(),
     };
+  }
+
+  /** Withdraws a pending class invitation so its link stops working. */
+  async revokeInvitation(
+    actor: OrgActor,
+    classId: number,
+    invitationId: number,
+  ): Promise<{ success: boolean; email: string }> {
+    const invitation = await this.deps.invitations.findById(invitationId);
+    if (!invitation || invitation.teamId !== classId) {
+      throw new NotFoundError('Invitation not found.');
+    }
+    if (invitation.status !== 'pending') {
+      throw new ConflictError(
+        invitation.status === 'accepted'
+          ? 'This invitation was already accepted, so it cannot be revoked.'
+          : 'This invitation is no longer pending.',
+      );
+    }
+    await this.deps.invitations.updateInvitation(invitationId, { status: 'declined' });
+
+    crashAudit(this.deps.audit, actor, AUDIT_ACTIONS.INVITE_STUDENTS, 'team', classId, {
+      revoke: true,
+      invitationId,
+      email: invitation.inviteeEmail,
+    });
+
+    return { success: true, email: invitation.inviteeEmail };
   }
 
   /** ENR-02. Expired/used tokens return 400 with contract error codes. */
   async acceptInvitation(userId: number, token: string): Promise<EnrollmentAcceptedDto> {
     const invitation = await this.deps.invitations.findByToken(token);
     if (!invitation) {
+      const link = await readLinkInvite(token);
+      if (link) {
+        return linkInviteService.accept(userId, link);
+      }
       throw new NotFoundError('Invitation not found.');
+    }
+    if (invitation.status === 'declined') {
+      throw new BadRequestError('INVITE_REVOKED: this invitation was withdrawn by the sender.');
     }
     if (invitation.status !== 'pending') {
       throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
@@ -718,7 +776,7 @@ export class ClassService {
     if (!caller) {
       throw new NotFoundError('User not found.');
     }
-    if (caller.email.trim().toLowerCase() !== invitation.inviteeEmail.toLowerCase()) {
+    if (caller.email.trim().toLowerCase() !== invitation.inviteeEmail.trim().toLowerCase()) {
       throw new ForbiddenError('This invitation was issued to a different email address.');
     }
 
@@ -739,23 +797,41 @@ export class ClassService {
     if (!isAlreadyMember && cls.maxMembers && cls.studentCount >= cls.maxMembers) {
       throw new ConflictError(`CLASS_FULL: the cohort has reached its maximum capacity of ${cls.maxMembers} students.`);
     }
-    if (!isAlreadyMember) {
-      await this.deps.members.insertStudent(invitation.teamId, userId);
-    }
-    await this.deps.invitations.markAccepted(invitation.invitationId, userId);
 
-    // Grant the student role + org scope so ENR-03 (/student/my-class) is
-    // immediately reachable after acceptance (F3 §04 RBAC matrix).
-    if (!(await this.deps.orgs.hasRole(userId, ROLES.ORG_STUDENT))) {
-      const roleId = await this.deps.orgs.findRoleId(ROLES.ORG_STUDENT);
-      if (roleId) {
-        await this.deps.orgs.assignRole(userId, roleId);
-      }
+    // Claim the invitation first: of two concurrent accepts (double click, replay)
+    // only one can flip it from pending, so nothing is granted twice.
+    const claimed = await this.deps.invitations.markAccepted(invitation.invitationId, userId);
+    if (claimed === false) {
+      throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
     }
-    await this.deps.scopes.setOrgIdWithRole(userId, classOrgId, ROLES.ORG_STUDENT);
+
+    try {
+      if (!isAlreadyMember) {
+        await this.deps.members.insertStudent(invitation.teamId, userId);
+      }
+
+      // Grant the student role + org scope so ENR-03 (/student/my-class) is
+      // immediately reachable after acceptance (F3 §04 RBAC matrix).
+      if (!(await this.deps.orgs.hasRole(userId, ROLES.ORG_STUDENT))) {
+        const roleId = await this.deps.orgs.findRoleId(ROLES.ORG_STUDENT);
+        if (roleId) {
+          await this.deps.orgs.assignRole(userId, roleId);
+        }
+      }
+      await this.deps.scopes.setOrgIdWithRole(userId, classOrgId, ROLES.ORG_STUDENT);
+    } catch (err) {
+      // Nothing usable was granted; reopen the invitation so the user can retry.
+      await this.deps.invitations
+        .updateInvitation(invitation.invitationId, { status: 'pending' })
+        .catch((reopenErr: unknown) =>
+          logger.warn({ reopenErr, invitationId: invitation.invitationId }, 'Could not reopen invitation'),
+        );
+      throw err;
+    }
 
     return {
       kind: 'class',
+      classId: invitation.teamId,
       className: cls.teamName,
       organizationName: (await this.orgName(classOrgId)) ?? '',
     };
@@ -850,13 +926,26 @@ export class ClassService {
       );
     }
 
-    await this.deps.invitations.markAccepted(invitationId, userId);
+    const claimed = await this.deps.invitations.markAccepted(invitationId, userId);
+    if (claimed === false) {
+      throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
+    }
 
     if (!(await this.deps.orgs.hasRole(userId, ROLES.PROFESSOR))) {
       const roleId = await this.deps.orgs.findRoleId(ROLES.PROFESSOR);
       await this.deps.orgs.assignRole(userId, roleId);
     }
     await this.deps.scopes.setOrgIdWithRole(userId, orgId, ROLES.PROFESSOR);
+    // Classes the inviter picked when sending the invitation (best effort, re-validated each).
+    const preassigned = await readProfessorInviteClasses(token).catch(() => [] as number[]);
+    for (const classId of preassigned) {
+      try {
+        await this.assignProfessor({ userId: inviterId, ipAddress: null, userAgent: null }, classId, userId);
+      } catch (err) {
+        logger.warn({ err, classId, userId }, 'Could not assign the new professor to a pre-selected class');
+      }
+    }
+    await clearProfessorInviteClasses(token).catch(() => undefined);
     await clearProfessorInviteOrg(token).catch((err: unknown) =>
       logger.warn({ err, invitationId }, 'Professor invite binding cleanup failed'),
     );
@@ -908,6 +997,16 @@ export class ClassService {
         continue;
       }
 
+      // Staff of this organization can never join its classes as students; refuse now
+      // instead of mailing a link that fails when opened.
+      if (user && orgId) {
+        const roleInOrg = await this.deps.memberships.getRoleInOrg(user.userId, orgId);
+        if (roleInOrg === ROLES.ORG_ADMIN || roleInOrg === ROLES.PROFESSOR) {
+          skipped.push({ email, reason: 'staff_member' });
+          continue;
+        }
+      }
+
       rows.push({
         teamId: classId,
         inviterId: actor.userId,
@@ -919,9 +1018,9 @@ export class ClassService {
     }
 
     await this.deps.invitations.insertMany(rows);
-    for (const row of rows) {
-      await this.deps.email.sendInvitationEmail(row.inviteeEmail, buildInviteUrl(row.token), row.token);
-    }
+    // The invitations exist from here on; a mail outage must not turn into a failed
+    // request (a retry would then say "already pending"). Report who was not mailed.
+    const undelivered = await this.deliverInvitations(actor, classId, rows);
 
     if (invited.length > 0) {
       crashAudit(this.deps.audit, actor, AUDIT_ACTIONS.INVITE_STUDENTS, 'team', classId, {
@@ -930,7 +1029,44 @@ export class ClassService {
       });
     }
 
-    return { invited, skipped };
+    return { invited, skipped, undelivered };
+  }
+
+  /** Sends class invitation emails in small batches; resolves with the addresses that failed. */
+  private async deliverInvitations(
+    actor: OrgActor,
+    classId: number,
+    rows: Array<{ inviteeEmail: string; token: string; expiresAt: Date }>,
+  ): Promise<string[]> {
+    if (rows.length === 0) {
+      return [];
+    }
+    const cls = await this.deps.classes.findById(classId).catch(() => null);
+    const inviter = await this.deps.orgs.findUserById(actor.userId).catch(() => null);
+    const organizationName = cls ? await this.orgName(cls.organizationId).catch(() => null) : null;
+
+    const failed: string[] = [];
+    for (let i = 0; i < rows.length; i += 5) {
+      const batch = rows.slice(i, i + 5);
+      const results = await Promise.allSettled(
+        batch.map((row) =>
+          this.deps.email.sendInvitationEmail(row.inviteeEmail, buildInviteUrl(row.token), row.token, {
+            inviterName: inviter?.fullName ?? null,
+            organizationName,
+            className: cls?.teamName ?? null,
+            roleLabel: 'a student',
+            expiresAt: row.expiresAt,
+          }),
+        ),
+      );
+      results.forEach((result, index) => {
+        if (result.status === 'rejected') {
+          logger.warn({ err: result.reason, email: batch[index]?.inviteeEmail }, 'Invitation email not delivered');
+          failed.push(batch[index]!.inviteeEmail);
+        }
+      });
+    }
+    return failed;
   }
 
   private async readJoinCodes(classId: number): Promise<ClassJoinCodeRecordDto[]> {
