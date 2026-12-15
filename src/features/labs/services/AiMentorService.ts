@@ -17,6 +17,12 @@ import { entitlementService } from './EntitlementService';
 import type { LabsRepository } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
 import { parseLabSpec } from '../validators/lab-spec.validator';
+import {
+  MAX_STORED_MESSAGES,
+  ReplyGuard,
+  cleanLearnerMessage,
+  composeSystemPrompt,
+} from './mentor-guard';
 
 /** Internal: newest-history window kept per session to bound prompt size. */
 const HISTORY_WINDOW = 20;
@@ -208,8 +214,13 @@ export class AiMentorService {
     userId: number,
     lessonId: number | null | undefined,
     labId: number | null | undefined,
-    message: string,
+    rawMessage: string,
+    signal?: AbortSignal,
   ): AsyncGenerator<string> {
+    const message = cleanLearnerMessage(rawMessage);
+    if (message === '') {
+      throw new ValidationError('Write a message for the mentor.');
+    }
     const context = await this.resolveContext(userId, normalizeId(lessonId), normalizeId(labId));
     await this.assertRateLimit(userId);
 
@@ -218,11 +229,24 @@ export class AiMentorService {
 
     const llmMessages = this.buildLlmMessages(session, context);
 
+    // The filter holds a partial word back, masks secret-shaped strings and enforces the reply ceiling.
+    const guard = new ReplyGuard();
     let reply = '';
     try {
-      for await (const token of this.deps.llm.streamCompletion(llmMessages)) {
-        reply += token;
-        yield token;
+      for await (const token of this.deps.llm.streamCompletion(llmMessages, { signal })) {
+        const safe = guard.push(token);
+        if (safe) {
+          reply += safe;
+          yield safe;
+        }
+        if (guard.wasTruncated) {
+          break;
+        }
+      }
+      const rest = guard.flush();
+      if (rest) {
+        reply += rest;
+        yield rest;
       }
     } catch (error) {
       await this.saveSession(session);
@@ -347,6 +371,8 @@ export class AiMentorService {
   }
 
   private async saveSession(session: StoredSession): Promise<void> {
+    // Bounded storage: a long conversation cannot grow the Redis value without limit.
+    session.messages = session.messages.slice(-MAX_STORED_MESSAGES);
     await redisClient.set(
       sessionKey(session.userId, sessionScope(session.contextLessonId, session.contextLabId)),
       JSON.stringify(session),
@@ -419,10 +445,7 @@ export class AiMentorService {
         sections.push('The learner has passed every step of this lab.');
       }
     }
-    const system =
-      sections.length > 0
-        ? `${this.deps.systemPrompt}\n\n## Context\n${sections.join('\n\n')}`
-        : this.deps.systemPrompt;
+    const system = composeSystemPrompt(this.deps.systemPrompt, sections);
 
     const history = session.messages.slice(-HISTORY_WINDOW);
     return [{ role: 'system', content: system }, ...history];

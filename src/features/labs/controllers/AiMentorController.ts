@@ -1,5 +1,7 @@
 import type { Request, Response } from 'express';
 import { aiMentorService } from '../services/AiMentorService';
+import { safeStreamError } from '../services/mentor-guard';
+import { logger } from '../../../shared/logger';
 
 function userId(req: Request): number {
   return Number(req.user?.sub);
@@ -18,12 +20,17 @@ export class AiMentorController {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
+    // Closing the panel or the tab stops the provider call, so abandoned replies stop costing tokens.
+    const abort = new AbortController();
+    res.on('close', () => abort.abort());
+
     try {
       const stream = aiMentorService.sendMessage(
         userId(req),
         req.body.lessonId,
         req.body.labId ?? null,
         req.body.message,
+        abort.signal,
       );
       for await (const token of stream) {
         res.write(`data: ${JSON.stringify({ delta: token })}\n\n`);
@@ -31,7 +38,12 @@ export class AiMentorController {
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (error) {
-      res.write(`data: ${JSON.stringify({ error: (error as Error).message })}\n\n`);
+      if (abort.signal.aborted) {
+        res.end();
+        return;
+      }
+      logger.warn({ err: error }, 'AI Mentor stream failed');
+      res.write(`data: ${JSON.stringify({ error: safeStreamError(error) })}\n\n`);
       res.end();
     }
   }

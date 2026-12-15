@@ -20,7 +20,10 @@ export interface LlmChatMessage {
  * decided here (F6 §12).
  */
 export class LlmApiAdapter {
-  async *streamCompletion(messages: LlmChatMessage[]): AsyncGenerator<string> {
+  async *streamCompletion(
+    messages: LlmChatMessage[],
+    options: { signal?: AbortSignal } = {},
+  ): AsyncGenerator<string> {
     if (!env.LLM_API_URL || !env.LLM_API_KEY) {
       logger.error('LLM API is not configured.');
       throw new AppError('AI Mentor is temporarily unavailable.', HTTP_STATUS.SERVICE_UNAVAILABLE);
@@ -35,9 +38,11 @@ export class LlmApiAdapter {
       body: JSON.stringify({
         model: env.AI_MENTOR_MODEL || undefined,
         stream: true,
+        max_tokens: env.AI_MENTOR_MAX_TOKENS,
         messages,
       }),
-      signal: AbortSignal.timeout(60_000),
+      // A learner who closes the panel (options.signal) stops the provider call and its cost.
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
     });
 
     if (!response.ok || !response.body) {
@@ -79,6 +84,7 @@ export class LlmApiAdapter {
         }
       }
     } finally {
+      await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   }
