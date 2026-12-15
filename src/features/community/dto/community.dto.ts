@@ -101,6 +101,19 @@ export interface AdminReportDto {
     userId: number;
     fullName: string | null;
   };
+  /** What was reported, so a moderator can judge it without leaving the queue. */
+  target: ReportTargetPreviewDto | null;
+}
+
+/** Short description of a reported target. `removable`: the resolve step can take the content down. */
+export interface ReportTargetPreviewDto {
+  label: string;
+  excerpt: string | null;
+  authorUserId: number | null;
+  authorName: string | null;
+  removable: boolean;
+  /** Already hidden or deleted, so there is nothing left to remove. */
+  gone: boolean;
 }
 
 /** Admin moderation queue summary widget. */

@@ -1,4 +1,4 @@
-import { and, count, desc, eq, sql } from 'drizzle-orm';
+import { and, count, desc, eq, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import {
   academyCourses,
@@ -14,6 +14,7 @@ import type {
   LikeTargetType,
   ReportTargetType,
   ReviewTargetType,
+  ReportTargetPreviewDto,
 } from '../dto/community.dto';
 
 /**
@@ -74,6 +75,33 @@ export interface ReportRow {
 
 export interface ReportWithReporterRow extends ReportRow {
   reporterFullName: string | null;
+}
+
+/**
+ * Who a non-platform moderator may see. The scope always comes from the server session, never the client.
+ * Org admins see reports about comments and members of their own organization; professors only about
+ * students in classes they teach. Reviews and courses are platform-wide and are never in scope.
+ */
+export type ModerationScope =
+  { kind: 'org_admin'; organizationId: number } | { kind: 'professor'; professorUserId: number };
+
+type ReportStatusValue = 'pending' | 'reviewing' | 'resolved' | 'dismissed';
+
+/** SQL condition: the report's target author (or reported user) belongs to the scope. */
+function scopeCondition(scope: ModerationScope): SQL {
+  const author = sql`(CASE ${reports.targetType}
+      WHEN 'comment' THEN (SELECT c.user_id FROM comments c WHERE c.comment_id = ${reports.targetId})
+      WHEN 'user' THEN ${reports.targetId}
+      ELSE NULL END)`;
+  if (scope.kind === 'org_admin') {
+    return sql`${author} IN (SELECT om.user_id FROM organization_memberships om WHERE om.organization_id = ${scope.organizationId} AND om.status = 'active')`;
+  }
+  return sql`${author} IN (
+    SELECT tm.user_id FROM team_members tm
+    JOIN teams t ON t.team_id = tm.team_id
+    WHERE tm.is_active = 1 AND tm.role = 'member'
+      AND (t.team_owner_id = ${scope.professorUserId}
+        OR EXISTS (SELECT 1 FROM team_members pm WHERE pm.team_id = tm.team_id AND pm.user_id = ${scope.professorUserId} AND pm.is_active = 1 AND pm.role IN ('captain', 'co_captain'))))`;
 }
 
 export interface ICommunityRepository {
@@ -152,19 +180,38 @@ export interface ICommunityRepository {
   }): Promise<number>;
   findReportById(reportId: number): Promise<ReportWithReporterRow | undefined>;
   listReports(
-    status: 'pending' | 'reviewing' | 'resolved' | 'dismissed' | undefined,
+    status: ReportStatusValue | undefined,
     skip: number,
     take: number,
+    scope?: ModerationScope,
   ): Promise<ReportWithReporterRow[]>;
-  countReports(status: 'pending' | 'reviewing' | 'resolved' | 'dismissed' | undefined): Promise<number>;
-  countReportsByStatus(): Promise<
-    Array<{ status: 'pending' | 'reviewing' | 'resolved' | 'dismissed'; value: number }>
-  >;
+  countReports(status: ReportStatusValue | undefined, scope?: ModerationScope): Promise<number>;
+  countReportsByStatus(
+    scope?: ModerationScope,
+  ): Promise<Array<{ status: ReportStatusValue; value: number }>>;
+  /** True when the report is about content or a member inside the scope. */
+  isReportInScope(reportId: number, scope: ModerationScope): Promise<boolean>;
+  /** A report that closed with the content taken down (used to prove an appeal is legitimate). */
+  hasResolvedReportOn(targetType: string, targetId: number): Promise<boolean>;
+  findOpenAppeal(
+    userId: number,
+    targetType: string,
+    targetId: number,
+  ): Promise<{ reportId: number; status: ReportStatusValue } | undefined>;
+  findLatestAppeal(
+    userId: number,
+    targetType: string,
+    targetId: number,
+  ): Promise<{ reportId: number; status: ReportStatusValue } | undefined>;
   setReportStatus(
     reportId: number,
-    status: 'resolved' | 'dismissed',
-    resolvedBy: number,
+    status: 'reviewing' | 'resolved' | 'dismissed',
+    actorUserId: number,
   ): Promise<void>;
+  describeReportTarget(
+    targetType: string,
+    targetId: number,
+  ): Promise<ReportTargetPreviewDto | null>;
   userExists(userId: number): Promise<boolean>;
   reviewExists(reviewId: number): Promise<boolean>;
 }
@@ -271,10 +318,7 @@ export class CommunityRepository implements ICommunityRepository {
       .offset(skip);
   }
 
-  async countApprovedReviews(
-    targetType: ReviewTargetType,
-    targetId: number,
-  ): Promise<number> {
+  async countApprovedReviews(targetType: ReviewTargetType, targetId: number): Promise<number> {
     const rows = await db
       .select({ value: count() })
       .from(reviews)
@@ -310,9 +354,7 @@ export class CommunityRepository implements ICommunityRepository {
       })
       .from(reviews)
       .innerJoin(users, eq(users.userId, reviews.userId))
-      .where(
-        status === 'all' ? undefined : eq(reviews.isApproved, status === 'approved'),
-      )
+      .where(status === 'all' ? undefined : eq(reviews.isApproved, status === 'approved'))
       .orderBy(desc(reviews.createdAt))
       .limit(take)
       .offset(skip);
@@ -322,17 +364,12 @@ export class CommunityRepository implements ICommunityRepository {
     const rows = await db
       .select({ value: count() })
       .from(reviews)
-      .where(
-        status === 'all' ? undefined : eq(reviews.isApproved, status === 'approved'),
-      );
+      .where(status === 'all' ? undefined : eq(reviews.isApproved, status === 'approved'));
     return rows[0]?.value ?? 0;
   }
 
   async setReviewApproved(reviewId: number, isApproved: boolean): Promise<void> {
-    await db
-      .update(reviews)
-      .set({ isApproved })
-      .where(eq(reviews.reviewId, reviewId));
+    await db.update(reviews).set({ isApproved }).where(eq(reviews.reviewId, reviewId));
   }
 
   async deleteReview(reviewId: number): Promise<void> {
@@ -522,17 +559,11 @@ export class CommunityRepository implements ICommunityRepository {
   }
 
   async setCommentHidden(commentId: number, isHidden: boolean): Promise<void> {
-    await db
-      .update(comments)
-      .set({ isHidden })
-      .where(eq(comments.commentId, commentId));
+    await db.update(comments).set({ isHidden }).where(eq(comments.commentId, commentId));
   }
 
   async setCommentPinned(commentId: number, isPinned: boolean): Promise<void> {
-    await db
-      .update(comments)
-      .set({ isPinned })
-      .where(eq(comments.commentId, commentId));
+    await db.update(comments).set({ isPinned }).where(eq(comments.commentId, commentId));
   }
 
   async adjustCommentLikesCount(commentId: number, delta: number): Promise<void> {
@@ -563,11 +594,7 @@ export class CommunityRepository implements ICommunityRepository {
     return likeId;
   }
 
-  async findLike(
-    userId: number,
-    targetType: LikeTargetType,
-    targetId: number,
-  ): Promise<boolean> {
+  async findLike(userId: number, targetType: LikeTargetType, targetId: number): Promise<boolean> {
     const rows = await db
       .select({ id: likes.likeId })
       .from(likes)
@@ -644,9 +671,10 @@ export class CommunityRepository implements ICommunityRepository {
   }
 
   async listReports(
-    status: 'pending' | 'reviewing' | 'resolved' | 'dismissed' | undefined,
+    status: ReportStatusValue | undefined,
     skip: number,
     take: number,
+    scope?: ModerationScope,
   ): Promise<ReportWithReporterRow[]> {
     return db
       .select({
@@ -665,43 +693,226 @@ export class CommunityRepository implements ICommunityRepository {
       })
       .from(reports)
       .innerJoin(users, eq(users.userId, reports.reporterUserId))
-      .where(status ? eq(reports.status, status) : undefined)
+      .where(
+        and(
+          status ? eq(reports.status, status) : undefined,
+          scope ? scopeCondition(scope) : undefined,
+        ),
+      )
       .orderBy(desc(reports.createdAt))
       .limit(take)
       .offset(skip);
   }
 
   async countReports(
-    status: 'pending' | 'reviewing' | 'resolved' | 'dismissed' | undefined,
+    status: ReportStatusValue | undefined,
+    scope?: ModerationScope,
   ): Promise<number> {
     const rows = await db
       .select({ value: count() })
       .from(reports)
-      .where(status ? eq(reports.status, status) : undefined);
+      .where(
+        and(
+          status ? eq(reports.status, status) : undefined,
+          scope ? scopeCondition(scope) : undefined,
+        ),
+      );
     return rows[0]?.value ?? 0;
   }
 
-  async countReportsByStatus(): Promise<
-    Array<{ status: 'pending' | 'reviewing' | 'resolved' | 'dismissed'; value: number }>
-  > {
+  async countReportsByStatus(
+    scope?: ModerationScope,
+  ): Promise<Array<{ status: ReportStatusValue; value: number }>> {
     return db
       .select({
         status: reports.status,
         value: count(),
       })
       .from(reports)
+      .where(scope ? scopeCondition(scope) : undefined)
       .groupBy(reports.status);
+  }
+
+  async isReportInScope(reportId: number, scope: ModerationScope): Promise<boolean> {
+    const rows = await db
+      .select({ id: reports.reportId })
+      .from(reports)
+      .where(and(eq(reports.reportId, reportId), scopeCondition(scope)))
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  async hasResolvedReportOn(targetType: string, targetId: number): Promise<boolean> {
+    const rows = await db
+      .select({ id: reports.reportId })
+      .from(reports)
+      .where(
+        and(
+          sql`${reports.targetType} = ${targetType}`,
+          eq(reports.targetId, targetId),
+          eq(reports.status, 'resolved'),
+          sql`${reports.reportReason} <> 'appeal'`,
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  async findOpenAppeal(userId: number, targetType: string, targetId: number) {
+    const rows = await db
+      .select({ reportId: reports.reportId, status: reports.status })
+      .from(reports)
+      .where(
+        and(
+          eq(reports.reporterUserId, userId),
+          sql`${reports.targetType} = ${targetType}`,
+          eq(reports.targetId, targetId),
+          eq(reports.reportReason, 'appeal'),
+          sql`${reports.status} IN ('pending', 'reviewing')`,
+        ),
+      )
+      .limit(1);
+    return rows[0];
+  }
+
+  async findLatestAppeal(userId: number, targetType: string, targetId: number) {
+    const rows = await db
+      .select({ reportId: reports.reportId, status: reports.status })
+      .from(reports)
+      .where(
+        and(
+          eq(reports.reporterUserId, userId),
+          sql`${reports.targetType} = ${targetType}`,
+          eq(reports.targetId, targetId),
+          eq(reports.reportReason, 'appeal'),
+        ),
+      )
+      .orderBy(desc(reports.createdAt))
+      .limit(1);
+    return rows[0];
   }
 
   async setReportStatus(
     reportId: number,
-    status: 'resolved' | 'dismissed',
-    resolvedBy: number,
+    status: 'reviewing' | 'resolved' | 'dismissed',
+    actorUserId: number,
   ): Promise<void> {
-    await db
-      .update(reports)
-      .set({ status, resolvedBy, resolvedAt: new Date() })
-      .where(eq(reports.reportId, reportId));
+    // `reviewing` claims the report without closing it; only a final status stamps who and when.
+    const patch =
+      status === 'reviewing'
+        ? { status }
+        : { status, resolvedBy: actorUserId, resolvedAt: new Date() };
+    await db.update(reports).set(patch).where(eq(reports.reportId, reportId));
+  }
+
+  async describeReportTarget(
+    targetType: string,
+    targetId: number,
+  ): Promise<ReportTargetPreviewDto | null> {
+    const excerpt = (text: string | null): string | null =>
+      text ? (text.length > 200 ? `${text.slice(0, 200)}…` : text) : null;
+
+    if (targetType === 'comment') {
+      const row = (
+        await db
+          .select({
+            content: comments.content,
+            isHidden: comments.isHidden,
+            userId: comments.userId,
+            authorName: users.fullName,
+          })
+          .from(comments)
+          .innerJoin(users, eq(users.userId, comments.userId))
+          .where(eq(comments.commentId, targetId))
+          .limit(1)
+      )[0];
+      if (!row)
+        return {
+          label: 'Comment (deleted)',
+          excerpt: null,
+          authorUserId: null,
+          authorName: null,
+          removable: false,
+          gone: true,
+        };
+      return {
+        label: 'Comment',
+        excerpt: excerpt(row.content),
+        authorUserId: row.userId,
+        authorName: row.authorName,
+        removable: true,
+        gone: row.isHidden,
+      };
+    }
+    if (targetType === 'review') {
+      const row = (
+        await db
+          .select({
+            title: reviews.title,
+            content: reviews.content,
+            rating: reviews.rating,
+            isApproved: reviews.isApproved,
+            userId: reviews.userId,
+            authorName: users.fullName,
+          })
+          .from(reviews)
+          .innerJoin(users, eq(users.userId, reviews.userId))
+          .where(eq(reviews.reviewId, targetId))
+          .limit(1)
+      )[0];
+      if (!row)
+        return {
+          label: 'Review (deleted)',
+          excerpt: null,
+          authorUserId: null,
+          authorName: null,
+          removable: false,
+          gone: true,
+        };
+      return {
+        label: `Review, ${row.rating} of 5`,
+        excerpt: excerpt([row.title, row.content].filter(Boolean).join(': ')),
+        authorUserId: row.userId,
+        authorName: row.authorName,
+        removable: true,
+        gone: !row.isApproved,
+      };
+    }
+    if (targetType === 'course') {
+      const row = (
+        await db
+          .select({ title: academyCourses.title })
+          .from(academyCourses)
+          .where(eq(academyCourses.courseId, targetId))
+          .limit(1)
+      )[0];
+      return {
+        label: 'Course',
+        excerpt: row?.title ?? null,
+        authorUserId: null,
+        authorName: null,
+        removable: false,
+        gone: !row,
+      };
+    }
+    if (targetType === 'user') {
+      const row = (
+        await db
+          .select({ fullName: users.fullName })
+          .from(users)
+          .where(eq(users.userId, targetId))
+          .limit(1)
+      )[0];
+      return {
+        label: 'User',
+        excerpt: row?.fullName ?? null,
+        authorUserId: targetId,
+        authorName: row?.fullName ?? null,
+        removable: false,
+        gone: !row,
+      };
+    }
+    return null;
   }
 
   async userExists(userId: number): Promise<boolean> {

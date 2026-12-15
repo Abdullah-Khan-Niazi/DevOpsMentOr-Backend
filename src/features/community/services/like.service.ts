@@ -58,7 +58,11 @@ export class LikeService {
   }
 
   /** OPS-18 (unlike): `DELETE /api/likes/:targetType/:targetId`. */
-  async unlike(userId: number, targetType: LikeTargetType, targetId: number): Promise<LikeResultDto> {
+  async unlike(
+    userId: number,
+    targetType: LikeTargetType,
+    targetId: number,
+  ): Promise<LikeResultDto> {
     const deleted = await this.deps.repo.deleteLike(userId, targetType, targetId);
     if (deleted === 0) {
       throw new NotFoundError('Like not found.');
@@ -68,10 +72,7 @@ export class LikeService {
     return { targetType, targetId, liked: false, likesCount };
   }
 
-  private async assertTargetExists(
-    targetType: LikeTargetType,
-    targetId: number,
-  ): Promise<void> {
+  private async assertTargetExists(targetType: LikeTargetType, targetId: number): Promise<void> {
     const exists =
       targetType === 'comment'
         ? await this.deps.repo.findCommentById(targetId)

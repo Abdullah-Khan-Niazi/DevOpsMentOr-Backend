@@ -1,9 +1,5 @@
 import { NotFoundError, ValidationError } from '../../../shared/errors';
-import type {
-  CommentDto,
-  CommentListDto,
-  CommentTargetType,
-} from '../dto/community.dto';
+import type { CommentDto, CommentListDto, CommentTargetType } from '../dto/community.dto';
 import type {
   CommentWithAuthorRow,
   ICommunityRepository,
@@ -89,11 +85,7 @@ export class CommentService {
 
     if (input.parentCommentId !== null) {
       const parent = await this.deps.repo.findCommentById(input.parentCommentId);
-      if (
-        !parent ||
-        parent.targetType !== input.targetType ||
-        parent.targetId !== input.targetId
-      ) {
+      if (!parent || parent.targetType !== input.targetType || parent.targetId !== input.targetId) {
         throw new ValidationError('Parent comment does not belong to the same target.');
       }
     }
