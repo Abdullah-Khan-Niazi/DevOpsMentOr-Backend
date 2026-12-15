@@ -248,6 +248,23 @@ export type QuizAnswerResponse =
   | { type: 'buckets'; placements: Array<{ answerId: number; bucket: number }> }
   | { type: 'terminal_check' };
 
+/**
+ * Correct answer of a question. Shared by the per-answer result (after the answer is locked)
+ * and the review. Null for terminal `check` questions (graded by the lab check).
+ */
+export type QuizCorrectAnswerDto = {
+  answerIds?: number[];
+  orderedAnswerIds?: number[];
+  placements?: Array<{ answerId: number; bucket: number }>;
+  text?: string;
+} | null;
+
+/** Hint of a learner question. `text` is null until the learner reveals it (it costs `cost` XP). */
+export interface QuizQuestionHintDto {
+  cost: number;
+  text: string | null;
+}
+
 /** Terminal block of a learner question. Setup and check commands are never included. */
 export interface TerminalStageDto {
   attemptId: number;
@@ -282,6 +299,8 @@ export interface LearnerQuizQuestionDto {
   };
   /** Per-question values from quiz_questions.config (0 when absent). */
   penalties: { wrongAnswer: number; guess: number };
+  /** Null when the question has no hint. The text is only present once revealed in this attempt. */
+  hint: QuizQuestionHintDto | null;
   /** Set when this question was already answered in this attempt. */
   response: QuizAnswerResultDto | null;
 }
@@ -309,6 +328,19 @@ export interface QuizAnswerResultDto {
   explanation: string | null;
   answeredAt: string;
   xp: XpDeltaDto;
+  /** The learner's submitted response, echoed so a reload shows their pick. */
+  yourResponse: QuizAnswerResponse | null;
+  /** Correct answer. Only present once the answer is locked; never part of the question payload. */
+  correct: QuizCorrectAnswerDto;
+}
+
+/** Result of revealing a question hint (POST .../questions/:questionId/hint). */
+export interface QuizHintResultDto {
+  questionId: number;
+  hint: string;
+  cost: number;
+  /** Delta written by this call: 0 when the hint was already revealed or the balance was 0. */
+  xp: XpDeltaDto;
 }
 
 /** Completed attempt summary (POST .../complete and GET /progress/quiz-attempts/:attemptId `result`). */
@@ -326,27 +358,32 @@ export interface QuizAttemptResultDto {
   /** Pass reward: sum of points earned on the first pass, else 0. */
   xpAwarded: number;
   penaltiesTotal: number;
-  breakdown: Array<{ questionId: number; isCorrect: boolean; pointsEarned: number; explanation: string | null }>;
+  breakdown: Array<{
+    questionId: number;
+    /** 1-based position the learner saw this question at in the attempt. */
+    position: number;
+    questionText: string;
+    isCorrect: boolean;
+    pointsEarned: number;
+    explanation: string | null;
+  }>;
   reviewAvailable: boolean;
   completedLessonIds: number[];
   xp: XpDeltaDto;
 }
 
-/** Review after the quiz is passed (GET /progress/quiz-attempts/:attemptId/review). */
+/** Review of a completed attempt, passed or failed (GET /progress/quiz-attempts/:attemptId/review). */
 export interface QuizReviewDto {
   attemptId: number;
   questions: Array<{
     questionId: number;
+    /** 1-based position the learner saw this question at in the attempt. */
+    position: number;
     questionText: string;
     questionType: string;
     yourResponse: unknown;
     isCorrect: boolean;
     explanation: string | null;
-    correct: {
-      answerIds?: number[];
-      orderedAnswerIds?: number[];
-      placements?: Array<{ answerId: number; bucket: number }>;
-      text?: string;
-    } | null;
+    correct: QuizCorrectAnswerDto;
   }>;
 }

@@ -175,3 +175,32 @@ describe('question write schemas', () => {
     expect(bad.success).toBe(false);
   });
 });
+
+describe('question hint config', () => {
+  const plain = [ans('a', true, 1), ans('b', false, 2)];
+
+  it('accepts an optional hint (trimmed, max 500) and hintCost on every question type', () => {
+    const shaped = checkQuestionShape('multiple_choice', { hint: '  Look at the flags.  ', hintCost: 2 }, plain);
+    expect(shaped.issues).toEqual([]);
+    expect(shaped.config).toMatchObject({ hint: 'Look at the flags.', hintCost: 2 });
+    expect(checkQuestionShape('fill_blank', { hint: 'x' }, [ans('ls', true, 1)]).issues).toEqual([]);
+    expect(checkQuestionShape('bucket_sort', { buckets: ['A', 'B'], hint: 'x' }, [ans('c', true, 1)]).issues).toEqual([]);
+    expect(
+      checkQuestionShape('terminal', terminalConfig({ mode: 'check', check: { type: 'command', command: 'true', expect: { mode: 'exitCode', value: 0 } } }, { hint: 'x' }), []).issues,
+    ).toEqual([]);
+  });
+
+  it('drops a blank hint and leaves hintCost absent when not authored', () => {
+    const config = checkQuestionShape('multiple_choice', { hint: '   ' }, plain).config;
+    // Undefined values vanish when the config is serialized into the JSON column.
+    expect(JSON.parse(JSON.stringify(config))).toEqual({ wrongPenalty: 2, guessPenalty: 0 });
+  });
+
+  it('rejects a hint over 500 characters and a negative or fractional hintCost', () => {
+    const tooLong = checkQuestionShape('multiple_choice', { hint: 'x'.repeat(501) }, plain).issues;
+    expect(tooLong.map((issue) => issue.path.join('.'))).toContain('config.hint');
+    expect(checkQuestionShape('multiple_choice', { hint: 'x'.repeat(500) }, plain).issues).toEqual([]);
+    expect(checkQuestionShape('multiple_choice', { hintCost: -1 }, plain).issues.length).toBe(1);
+    expect(checkQuestionShape('multiple_choice', { hintCost: 1.5 }, plain).issues.length).toBe(1);
+  });
+});

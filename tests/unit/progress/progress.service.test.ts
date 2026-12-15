@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConflictError, ForbiddenError, NotFoundError } from '../../../src/shared/errors';
-import { ProgressService, type ProgressServiceDeps } from '../../../src/features/progress/services/ProgressService';
+import { ProgressService, rankCoursesByMembers, type ProgressServiceDeps } from '../../../src/features/progress/services/ProgressService';
 import { activityLogService } from '../../../src/features/progress/services/ActivityLogService';
 import { redisClient } from '../../../src/app/cache/redis';
 
@@ -73,6 +73,7 @@ function makeRepo(): RepoMock {
     quizAttemptStats: vi.fn(async () => new Map()),
     getContinueLearningRow: vi.fn(async () => null),
     listStartedCourses: vi.fn(async () => [{ courseId: 1, title: 'Containers', lastAccessedAt: new Date() }]),
+    listActivityCourses: vi.fn(async () => []),
     listClassAssignedCourses: vi.fn(async () => [{ courseId: 1, title: 'Containers', lastAccessedAt: null }]),
     listClassStudents: vi.fn(async () => []),
     listOrgStudents: vi.fn(async () => []),
@@ -312,6 +313,19 @@ describe('ProgressService', () => {
       expect(result.isCompleted).toBe(true);
     });
 
+    it('reports whole-number progress that is never 0% once started nor 100% before the end', async () => {
+      const partial = makeRepo();
+      partial.countCompletedItemsByCourse.mockResolvedValueOnce(1);
+      const started = await makeService(partial).service.getCourseProgress(9, 1);
+      expect(started.progressPercentage).toBe(10);
+
+      const nearlyDone = makeRepo();
+      nearlyDone.countCompletedItemsByCourse.mockResolvedValueOnce(9);
+      const almost = await makeService(nearlyDone).service.getCourseProgress(9, 1);
+      expect(almost.progressPercentage).toBe(90);
+      expect(almost.isCompleted).toBe(false);
+    });
+
     it('404s COURSE_NOT_FOUND for an unpublished course', async () => {
       const repo = makeRepo();
       repo.findPublishedCourse.mockResolvedValueOnce(null);
@@ -472,6 +486,46 @@ describe('ProgressService', () => {
     });
   });
 
+  describe('class without assigned courses (WB-5: list and drawer share one source)', () => {
+    const actor = { userId: 3, permissions: ['progress.class.read'], roles: ['professor'] };
+
+    it('rolls the roster up over the course its members work on instead of showing 0 lessons', async () => {
+      const repo = makeRepo();
+      repo.listClassAssignedCourses.mockResolvedValue([]);
+      repo.listClassStudents.mockResolvedValue([
+        { userId: 7, fullName: 'Student One', email: 'a@example.com', joinedAt: new Date() },
+        { userId: 8, fullName: 'Student Two', email: 'b@example.com', joinedAt: new Date() },
+      ]);
+      repo.listStartedCourses.mockImplementation(async (userId: number) =>
+        userId === 8 ? [{ courseId: 1, title: 'Containers', lastAccessedAt: new Date() }] : [],
+      );
+      repo.countCompletedItemsByModuleForUsers.mockResolvedValueOnce(new Map([[10, 5]]));
+      const { service } = makeService(repo);
+
+      const result = await service.getClassStudentsProgress(99, actor);
+
+      expect(result.courseOptions).toEqual([{ courseId: 1, title: 'Containers' }]);
+      expect(result.moduleAverages[0]).toMatchObject({ moduleId: 10, totalLessons: 5 });
+      expect(repo.countCompletedItemsByModuleForUsers).toHaveBeenCalledWith([7, 8], 1);
+    });
+
+    it('rankCoursesByMembers prefers the course most members touched, then the most recent', () => {
+      const old = new Date('2026-01-01');
+      const recent = new Date('2026-06-01');
+      const ranked = rankCoursesByMembers([
+        [{ courseId: 2, title: 'B', lastAccessedAt: recent }],
+        [
+          { courseId: 1, title: 'A', lastAccessedAt: old },
+          { courseId: 2, title: 'B', lastAccessedAt: old },
+        ],
+        [{ courseId: 1, title: 'A', lastAccessedAt: old }],
+      ]);
+      // Tie on members (2 each): the more recent course wins.
+      expect(ranked.map((course) => course.courseId)).toEqual([2, 1]);
+      expect(rankCoursesByMembers([])).toEqual([]);
+    });
+  });
+
   describe('getOrgStudentsProgress (org scope)', () => {
     it('403s when the caller is not an org admin of that org', async () => {
       const { service } = makeService(makeRepo(), { role: 'professor' });
@@ -490,6 +544,172 @@ describe('ProgressService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0].className).toBe('DevOps A');
+    });
+  });
+
+  describe('org without assigned courses (WB-8: org views share the class source)', () => {
+    const actor = { userId: 3, permissions: ['progress.org.read'], roles: ['org_admin'] };
+    const orgStudent = (userId: number, className: string | null = 'Class A') => ({
+      userId,
+      fullName: `Student ${userId}`,
+      email: `s${userId}@example.com`,
+      joinedAt: new Date(),
+      className,
+    });
+    const started = (courseId: number, title = `Course ${courseId}`) => ({
+      courseId,
+      title,
+      lastAccessedAt: new Date('2026-06-01'),
+    });
+
+    it('measures every row against the course the org students work on when nothing is assigned', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      repo.listOrgStudents.mockResolvedValue([orgStudent(7), orgStudent(8)]);
+      repo.listStartedCourses.mockImplementation(async (userId: number) =>
+        userId === 8 ? [started(16)] : [],
+      );
+      repo.countPublishedItemsByCourse.mockResolvedValue(21);
+      repo.countCompletedItemsForUsers.mockResolvedValue(new Map([[8, 4]]));
+      repo.countCompletedModulesForUsers.mockResolvedValue(new Map([[8, 1]]));
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      const rows = await service.getOrgStudentsProgress(5, actor);
+
+      expect(repo.countCompletedItemsForUsers).toHaveBeenCalledWith([7, 8], 16);
+      expect(rows.find((row) => row.userId === 8)).toMatchObject({
+        progressPercentage: 19,
+        completedLessonCount: 4,
+        totalLessons: 21,
+        completedModuleCount: 1,
+      });
+      expect(rows.find((row) => row.userId === 7)).toMatchObject({ progressPercentage: 0, totalLessons: 21 });
+    });
+
+    it('prefers the course assigned to a class over what members touched', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(3);
+      repo.listOrgStudents.mockResolvedValue([orgStudent(8)]);
+      repo.listStartedCourses.mockResolvedValue([started(16)]);
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      await service.getOrgStudentsProgress(5, actor);
+
+      expect(repo.countCompletedItemsForUsers).toHaveBeenCalledWith([8], 3);
+      expect(repo.listStartedCourses).not.toHaveBeenCalled();
+    });
+
+    it('picks the course most students across several classes touched', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      repo.listOrgStudents.mockResolvedValue([
+        orgStudent(1, 'Class A'),
+        orgStudent(2, 'Class B'),
+        orgStudent(3, 'Class B'),
+      ]);
+      repo.listStartedCourses.mockImplementation(async (userId: number) =>
+        userId === 1 ? [started(5)] : [started(9)],
+      );
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      await service.getOrgStudentsProgress(5, actor);
+
+      expect(repo.countCompletedItemsForUsers).toHaveBeenCalledWith([1, 2, 3], 9);
+    });
+
+    it('falls back to the activity log for students whose progress rows were never written', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      repo.listOrgStudents.mockResolvedValue([orgStudent(7)]);
+      repo.listStartedCourses.mockResolvedValue([]);
+      repo.listActivityCourses.mockResolvedValue([started(12)]);
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      await service.getOrgStudentsProgress(5, actor);
+
+      expect(repo.countCompletedItemsForUsers).toHaveBeenCalledWith([7], 12);
+    });
+
+    it('stays at zero (no crash) when nothing is assigned and nobody started anything', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      repo.listOrgStudents.mockResolvedValue([orgStudent(7)]);
+      repo.listStartedCourses.mockResolvedValue([]);
+      repo.listActivityCourses.mockResolvedValue([]);
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      const rows = await service.getOrgStudentsProgress(5, actor);
+
+      expect(rows[0]).toMatchObject({ progressPercentage: 0, totalLessons: 0 });
+      expect(repo.countCompletedItemsForUsers).not.toHaveBeenCalled();
+    });
+
+    it('never counts a user who is in no class (not an org roster student)', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      repo.listOrgStudents.mockResolvedValue([orgStudent(7)]); // user 99 has no class: absent
+      repo.listStartedCourses.mockResolvedValue([started(16)]);
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      const rows = await service.getOrgStudentsProgress(5, actor);
+
+      expect(rows.map((row) => row.userId)).toEqual([7]);
+      expect(repo.listStartedCourses).not.toHaveBeenCalledWith(99);
+    });
+
+    it('paged view: searching does not change the course the rows are measured on', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      const roster = [
+        { ...orgStudent(1), fullName: 'Ada' },
+        { ...orgStudent(2), fullName: 'Bob' },
+        { ...orgStudent(3), fullName: 'Bobby' },
+      ];
+      repo.listOrgStudents.mockResolvedValue(roster);
+      repo.listStartedCourses.mockImplementation(async (userId: number) =>
+        userId === 1 ? [started(5)] : [started(9)],
+      );
+      const { service } = makeService(repo, { role: 'org_admin' });
+      const query = { page: 1, pageSize: 20, sortBy: 'fullName' as const, sortDir: 'asc' as const };
+
+      await service.getOrgStudentsProgressPage(5, actor, { ...query, search: 'ada' });
+
+      // Course 9 (two students) wins even though only Ada (course 5) matches the search.
+      expect(repo.countCompletedItemsForUsers).toHaveBeenCalledWith([1], 9);
+    });
+
+    it('getOrgModulesDone counts completed modules on the same resolved course', async () => {
+      const repo = makeRepo();
+      repo.findFirstAssignedCourseForOrg.mockResolvedValue(null);
+      repo.listOrgStudents.mockResolvedValue([orgStudent(8)]);
+      repo.listStartedCourses.mockResolvedValue([started(16)]);
+      repo.countCompletedModulesForUsers.mockResolvedValue(new Map([[8, 1]]));
+      const { service } = makeService(repo, { role: 'org_admin' });
+
+      const counts = await service.getOrgModulesDone(5, [8, 50]);
+
+      expect(repo.countCompletedModulesForUsers).toHaveBeenCalledWith([8, 50], 16);
+      expect(counts.get(8)).toBe(1);
+    });
+
+    it('getClassAverageProgress averages the roster percentages over the class course', async () => {
+      const repo = makeRepo();
+      repo.listClassAssignedCourses.mockResolvedValue([]);
+      repo.listClassStudents.mockResolvedValue([
+        { userId: 7, fullName: 'One', email: 'a@example.com', joinedAt: new Date() },
+        { userId: 8, fullName: 'Two', email: 'b@example.com', joinedAt: new Date() },
+      ]);
+      repo.listStartedCourses.mockImplementation(async (userId: number) =>
+        userId === 8 ? [started(16)] : [],
+      );
+      repo.countPublishedItemsByCourse.mockResolvedValue(21);
+      repo.countCompletedItemsForUsers.mockResolvedValue(new Map([[8, 4]]));
+      const { service } = makeService(repo);
+
+      // (0 + 19) / 2 = 9.5 -> 10, identical to what the class overview card computes.
+      expect(await service.getClassAverageProgress(1)).toBe(10);
+      repo.listClassStudents.mockResolvedValue([]);
+      expect(await service.getClassAverageProgress(1)).toBeNull();
     });
   });
 

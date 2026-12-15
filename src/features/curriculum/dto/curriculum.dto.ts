@@ -199,6 +199,10 @@ export interface QuestionConfigDto {
   wrongPenalty?: number;
   /** Penalty for a guessed terminal answer (points). Absent on legacy rows: treated as 0. */
   guessPenalty?: number;
+  /** Optional learner hint (max 500 chars), revealed on demand for `hintCost` XP. */
+  hint?: string;
+  /** XP a revealed hint costs. Absent: CONTENT_DEFAULTS.quizHintCost. */
+  hintCost?: number;
   terminal?: TerminalQuestionConfigDto;
 }
 

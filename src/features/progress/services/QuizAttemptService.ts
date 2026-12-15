@@ -17,6 +17,7 @@ import { HTTP_STATUS } from '../../../shared/constants';
 import { AppError, ConflictError, ERROR_CODES, ForbiddenError, NotFoundError } from '../../../shared/errors';
 import { logger } from '../../../shared/logger';
 import { escapeLike } from '../../gamification/config/award-keys';
+import { CONTENT_DEFAULTS } from '../../gamification/config/content-defaults';
 import { awardKeys, awardService, type Tx } from '../../gamification/services/award.service';
 import { gamificationService } from '../../gamification/services/gamification.service';
 import type { LabStepCheck } from '../../labs/dto/lab-spec.dto';
@@ -33,6 +34,8 @@ import type {
   QuizAttemptDto,
   QuizAttemptResultDto,
   QuizAttemptStartDto,
+  QuizCorrectAnswerDto,
+  QuizHintResultDto,
   QuizQuestionType,
   QuizReviewDto,
   QuizStatusDto,
@@ -166,6 +169,20 @@ function readConfigPenalties(config: Record<string, unknown> | null): { wrongPen
   };
 }
 
+/** Hint text of a question config: a non-empty string, else null. Never sent before it is revealed. */
+function readConfigHint(config: Record<string, unknown> | null): string | null {
+  const value = config?.hint;
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+/** XP a hint costs (config `hintCost`, default CONTENT_DEFAULTS.quizHintCost when absent). */
+function readConfigHintCost(config: Record<string, unknown> | null): number {
+  const value = config?.hintCost;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+    ? value
+    : CONTENT_DEFAULTS.quizHintCost;
+}
+
 function misconfiguredQuestion(): AppError {
   return new AppError('This quiz question is misconfigured.', HTTP_STATUS.INTERNAL_SERVER_ERROR);
 }
@@ -255,6 +272,8 @@ function toLearnerQuestionDto(
     attemptId: number;
     position: number;
     terminal: LearnerQuizQuestionDto['terminal'];
+    /** Revealed hint text, or null while the hint is still hidden. */
+    revealedHint: string | null;
     response: QuizAnswerResultDto | null;
   },
 ): LearnerQuizQuestionDto {
@@ -296,12 +315,13 @@ function toLearnerQuestionDto(
       wrongAnswer: readConfigInt(config, 'wrongPenalty'),
       guess: readConfigInt(config, 'guessPenalty'),
     },
+    hint: readConfigHint(config) === null ? null : { cost: readConfigHintCost(config), text: view.revealedHint },
     response: view.response,
   };
 }
 
-/** Correct answer shown in review only after the quiz is passed. */
-function correctFor(question: QuestionRow): QuizReviewDto['questions'][number]['correct'] {
+/** Correct answer of a question. Only ever returned after the answer is locked or the attempt is completed. */
+function correctFor(question: QuestionRow): QuizCorrectAnswerDto {
   const correctIds = question.answers.filter((answer) => answer.isCorrect).map((answer) => answer.answerId);
   const firstCorrectText = (): string => question.answers.find((answer) => answer.isCorrect)?.answerText ?? '';
   switch (question.questionType) {
@@ -336,6 +356,12 @@ function parseStoredResponse(raw: string | null): unknown {
   } catch {
     return raw;
   }
+}
+
+/** Stored response as the typed echo of the submitted answer; null for rows that do not hold one. */
+function storedAnswerOf(raw: string | null): QuizAnswerResponse | null {
+  const parsed = parseStoredResponse(raw);
+  return isRecord(parsed) && typeof parsed.type === 'string' ? (parsed as unknown as QuizAnswerResponse) : null;
 }
 
 /* ── Drizzle reads (quiz engine only; no other file is edited for them) ─ */
@@ -562,20 +588,22 @@ async function latestBalance(exec: Exec, userId: number): Promise<number> {
     .where(eq(pointsHistory.userId, userId))
     .orderBy(desc(pointsHistory.historyId))
     .limit(1);
-  return rows[0]?.balance ?? 0;
+  return Math.max(0, rows[0]?.balance ?? 0);
 }
 
 /**
- * Quiz penalty ledger rows of one attempt (keys quiz_wrong / quiz_guess, contracts 5.1).
- * Returns the total deducted (positive) and the questions whose guess penalty was recorded.
+ * Quiz penalty ledger rows of one attempt (keys quiz_wrong / quiz_guess / quiz_hint, contracts 5.1).
+ * Returns the total deducted (positive), the questions whose guess penalty was recorded and the
+ * questions whose hint was revealed (the hint row is its own idempotency record).
  */
 async function loadQuizPenalties(
   exec: Exec,
   userId: number,
   attemptId: number,
-): Promise<{ total: number; guessed: Set<number> }> {
+): Promise<{ total: number; guessed: Set<number>; hinted: Set<number> }> {
   const wrongPattern = `${escapeLike(`[k:quiz_wrong:${attemptId}:`)}%`;
   const guessPattern = `${escapeLike(`[k:quiz_guess:${attemptId}:`)}%`;
+  const hintPattern = `${escapeLike(`[k:quiz_hint:${attemptId}:`)}%`;
   const rows = await exec
     .select({ description: pointsHistory.description, pointsChange: pointsHistory.pointsChange })
     .from(pointsHistory)
@@ -585,18 +613,22 @@ async function loadQuizPenalties(
       or(
         sql`${pointsHistory.description} COLLATE utf8mb4_bin LIKE ${wrongPattern} ESCAPE '!'`,
         sql`${pointsHistory.description} COLLATE utf8mb4_bin LIKE ${guessPattern} ESCAPE '!'`,
+        sql`${pointsHistory.description} COLLATE utf8mb4_bin LIKE ${hintPattern} ESCAPE '!'`,
       ),
     ));
   let total = 0;
   const guessed = new Set<number>();
+  const hinted = new Set<number>();
   for (const row of rows) {
     total -= row.pointsChange;
-    const match = /^\[k:quiz_(wrong|guess):\d+:(\d+)\] /.exec(row.description ?? '');
+    const match = /^\[k:quiz_(wrong|guess|hint):\d+:(\d+)\] /.exec(row.description ?? '');
     if (match && match[1] === 'guess') {
       guessed.add(Number(match[2]));
+    } else if (match && match[1] === 'hint') {
+      hinted.add(Number(match[2]));
     }
   }
-  return { total, guessed };
+  return { total, guessed, hinted };
 }
 
 /** Learner result of one stored answer (penalties are the question's configured values). */
@@ -616,6 +648,8 @@ function answerResultDto(
     explanation: question.explanation,
     answeredAt: record.answeredAt.toISOString(),
     xp,
+    yourResponse: storedAnswerOf(record.answerText),
+    correct: correctFor(question),
   };
 }
 
@@ -1014,7 +1048,63 @@ export class QuizAttemptService {
       explanation: question.explanation,
       answeredAt: outcome.answeredAt.toISOString(),
       xp: outcome.xp,
+      yourResponse: body.response,
+      correct: correctFor(question),
     };
+  }
+
+  /**
+   * POST .../questions/:questionId/hint. Reveals the question's hint and charges its XP cost once
+   * per attempt and question (ledger key `quiz_hint:<attempt>:<question>`, floored at 0 by the award
+   * service). Repeat calls return the hint again for free. Refused once the question is answered.
+   */
+  async revealHint(
+    userId: number,
+    attemptId: number,
+    questionId: number,
+    roles: string[] = [],
+  ): Promise<QuizHintResultDto> {
+    const attempt = await this.requireOwnedAttempt(db, userId, attemptId);
+    const quiz = await this.loadAccessibleQuiz(userId, attempt.quizId, roles);
+    this.assertOpen(attempt);
+    if (isExpired(attempt.startedAt, quiz.timeLimitMinutes, new Date())) {
+      await this.finalizeExpired(userId, attemptId);
+      throw timeExpired();
+    }
+
+    const question = await this.requireActiveQuestion(db, quiz.quizId, questionId);
+    const hint = readConfigHint(question.config);
+    if (hint === null) {
+      throw new NotFoundError('This question has no hint.');
+    }
+    const cost = readConfigHintCost(question.config);
+
+    const outcome = await awardService.withUserLock(userId, async (tx) => {
+      const locked = await this.requireOwnedAttempt(tx, userId, attemptId);
+      this.assertOpen(locked);
+      if (isExpired(locked.startedAt, quiz.timeLimitMinutes, new Date())) {
+        return { expired: true as const };
+      }
+      const alreadyRevealed = await awardService.hasKey(tx, userId, awardKeys.quizHint(attemptId, questionId));
+      if (!alreadyRevealed) {
+        await assertUnanswered(tx, attemptId, questionId);
+      }
+      const applied = await awardService.apply(tx, {
+        userId,
+        key: awardKeys.quizHint(attemptId, questionId),
+        points: -cost,
+        sourceType: 'penalty',
+        sourceId: quiz.quizId,
+        label: `Hint used: ${quiz.title}`,
+      });
+      return { expired: false as const, xp: { delta: applied.pointsChange, balance: await awardService.balance(tx, userId) } };
+    });
+
+    if (outcome.expired) {
+      await this.finalizeExpired(userId, attemptId);
+      throw timeExpired();
+    }
+    return { questionId, hint, cost, xp: outcome.xp };
   }
 
   /** POST /progress/quiz-attempts/:attemptId/complete. Expired attempts are finalized by the same rules. */
@@ -1037,20 +1127,32 @@ export class QuizAttemptService {
     });
   }
 
-  /** GET /progress/quiz-attempts/:attemptId/review. Only after the quiz is passed. */
+  /**
+   * GET /progress/quiz-attempts/:attemptId/review. Passed or failed attempts, only once the attempt
+   * is completed (an open attempt past its time limit is finalized first); never during the attempt.
+   */
   async getReview(userId: number, attemptId: number, roles: string[] = []): Promise<QuizReviewDto> {
     const attempt = await this.requireOwnedAttempt(db, userId, attemptId);
-    await this.loadAccessibleQuiz(userId, attempt.quizId, roles);
-    if (!(await this.deps.repo.hasPassedQuizAttempt(userId, attempt.quizId))) {
-      throw new ConflictError('Pass the quiz to unlock the review.', [{ code: ERROR_CODES.QUIZ_NOT_PASSED }]);
+    const quiz = await this.loadAccessibleQuiz(userId, attempt.quizId, roles);
+    if (!attempt.completedAt) {
+      if (isExpired(attempt.startedAt, quiz.timeLimitMinutes, new Date())) {
+        await this.finalizeExpired(userId, attemptId);
+      } else {
+        throw new ConflictError('Finish the attempt to unlock the review.', [{ code: ERROR_CODES.ATTEMPT_NOT_COMPLETED }]);
+      }
     }
 
     const state = await this.loadState(db, userId, attemptId);
+    const byId = new Map(state.questions.map((question) => [question.questionId, question]));
+    const ordered = orderQuestions(attemptId, state.questions.map((question) => question.questionId));
     return {
       attemptId,
-      questions: state.questions.map((question) => {
+      questions: ordered.flatMap((questionId, index) => {
+        const question = byId.get(questionId);
+        if (!question) return [];
         const answer = state.answers.get(question.questionId);
-        return {
+        return [{
+          position: index + 1,
           questionId: question.questionId,
           questionText: question.questionText,
           questionType: question.questionType,
@@ -1058,7 +1160,7 @@ export class QuizAttemptService {
           isCorrect: answer?.isCorrect ?? false,
           explanation: question.explanation,
           correct: correctFor(question),
-        };
+        }];
       }),
     };
   }
@@ -1262,7 +1364,7 @@ export class QuizAttemptService {
       exec,
       questions.flatMap((question) => (question.questionType === 'terminal' ? [readTerminalConfig(question.config).imageId] : [])),
     );
-    const penalties = answers.size > 0 ? await loadQuizPenalties(exec, userId, attempt.attemptId) : null;
+    const penalties = await loadQuizPenalties(exec, userId, attempt.attemptId);
     const balance = answers.size > 0 ? await latestBalance(exec, userId) : 0;
 
     const learnerQuestions: LearnerQuizQuestionDto[] = [];
@@ -1287,11 +1389,12 @@ export class QuizAttemptService {
                 staged: record ? { instanceId: record.instanceId, stagedAt: record.stagedAt.toISOString() } : null,
               }
             : null,
+          revealedHint: penalties.hinted.has(question.questionId) ? readConfigHint(question.config) : null,
           response: answer
             ? answerResultDto(
                 question,
                 answer,
-                penalties?.guessed.has(question.questionId) ?? false,
+                penalties.guessed.has(question.questionId),
                 { delta: 0, balance },
               )
             : null,
@@ -1322,6 +1425,8 @@ export class QuizAttemptService {
     const { attempt, quiz, questions, answers } = state;
     const answered = questions.filter((question) => answers.has(question.questionId));
     const penalties = await loadQuizPenalties(exec, userId, attempt.attemptId);
+    const learnerOrder = orderQuestions(attempt.attemptId, questions.map((question) => question.questionId));
+    const positionOf = new Map(learnerOrder.map((questionId, index) => [questionId, index + 1]));
     return {
       attemptId: attempt.attemptId,
       quizId: quiz.quizId,
@@ -1339,12 +1444,15 @@ export class QuizAttemptService {
         const answer = answers.get(question.questionId);
         return {
           questionId: question.questionId,
+          position: positionOf.get(question.questionId) ?? question.questionOrder,
+          questionText: question.questionText,
           isCorrect: answer?.isCorrect ?? false,
           pointsEarned: answer?.pointsEarned ?? 0,
           explanation: answer ? question.explanation : null,
         };
-      }),
-      reviewAvailable: await this.deps.repo.hasPassedQuizAttempt(userId, quiz.quizId, exec),
+      }).sort((a, b) => a.position - b.position),
+      // A result only exists for a completed attempt, and completed attempts (passed or failed) can be reviewed.
+      reviewAvailable: true,
       completedLessonIds: extras.completedLessonIds,
       xp: extras.xp,
     };

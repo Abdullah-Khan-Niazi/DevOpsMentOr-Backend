@@ -60,6 +60,7 @@ vi.mock('../../../src/features/progress/services/QuizAttemptService', () => ({
     stageTerminal: vi.fn(),
     submitAnswer: vi.fn(),
     complete: vi.fn(),
+    revealHint: vi.fn(),
     getReview: vi.fn(),
     getAttemptHistory: vi.fn(),
   },
@@ -265,16 +266,16 @@ describe(' HTTP integration + security matrix', () => {
       expect(res.status).toBe(409);
     });
 
-    it('completes an attempt and gates the review with 409 QUIZ_NOT_PASSED', async () => {
+    it('completes an attempt and gates the review with 409 ATTEMPT_NOT_COMPLETED while it is open', async () => {
       quizAttemptServiceMock.complete.mockResolvedValueOnce({ attemptId: 41, isPassed: true } as never);
       const done = await request(app).post('/progress/quiz-attempts/41/complete').send({});
       expect(done.status).toBe(200);
       expect(quizAttemptServiceMock.complete).toHaveBeenCalledWith(7, 41, []);
 
-      quizAttemptServiceMock.getReview.mockRejectedValueOnce(new ConflictError('not passed', [{ code: 'QUIZ_NOT_PASSED' }]));
+      quizAttemptServiceMock.getReview.mockRejectedValueOnce(new ConflictError('not completed', [{ code: 'ATTEMPT_NOT_COMPLETED' }]));
       const review = await request(app).get('/progress/quiz-attempts/41/review');
       expect(review.status).toBe(409);
-      expect(JSON.stringify(review.body)).toContain('QUIZ_NOT_PASSED');
+      expect(JSON.stringify(review.body)).toContain('ATTEMPT_NOT_COMPLETED');
     });
 
     it('terminal stage needs the labs create permission and a valid region', async () => {
@@ -287,6 +288,24 @@ describe(' HTTP integration + security matrix', () => {
 
       asUser({ sub: 7, permissions: SELF_RW });
       expect((await request(app).post('/progress/quiz-attempts/41/questions/30/stage').send({})).status).toBe(403);
+    });
+
+    it('reveals a hint through POST .../questions/:questionId/hint (empty body only, self-write permission)', async () => {
+      quizAttemptServiceMock.revealHint.mockResolvedValueOnce({ questionId: 30, hint: 'Try ls -l', cost: 1, xp: { delta: -1, balance: 9 } } as never);
+      const ok = await request(app).post('/progress/quiz-attempts/41/questions/30/hint').send({});
+      expect(ok.status).toBe(200);
+      expect(ok.body.data.hint).toMatchObject({ hint: 'Try ls -l', cost: 1 });
+      expect(quizAttemptServiceMock.revealHint).toHaveBeenCalledWith(7, 41, 30, []);
+
+      expect((await request(app).post('/progress/quiz-attempts/41/questions/30/hint').send({ cost: 0 })).status).toBe(422);
+      expect((await request(app).post('/progress/quiz-attempts/41/questions/abc/hint').send({})).status).toBe(422);
+      expect(quizAttemptServiceMock.revealHint).toHaveBeenCalledTimes(1);
+
+      quizAttemptServiceMock.revealHint.mockRejectedValueOnce(new ConflictError('answered', [{ code: 'QUESTION_ALREADY_ANSWERED' }]));
+      expect((await request(app).post('/progress/quiz-attempts/41/questions/30/hint').send({})).status).toBe(409);
+
+      asUser({ sub: 7, permissions: ['progress.self.read'] });
+      expect((await request(app).post('/progress/quiz-attempts/41/questions/30/hint').send({})).status).toBe(403);
     });
 
     it('the learner attempt payload passes through exactly as the service built it', async () => {

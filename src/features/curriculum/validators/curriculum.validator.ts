@@ -260,6 +260,20 @@ export const questionPenaltySchema = {
 
 const instructionsSchema = z.string().max(2000).optional();
 
+/**
+ * Optional learner hint (revealed on demand for `hintCost` XP; an absent cost means CONTENT_DEFAULTS.quizHintCost at read time).
+ * Stored in `quiz_questions.config`; a blank hint is dropped so the question has no hint.
+ */
+export const questionHintSchema = {
+  hint: z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .transform((value) => (value === undefined || value === '' ? undefined : value)),
+  hintCost: z.number().int().min(0).max(1000).optional(),
+};
+
 const answerInputSchema = z.object({
   answerText: z.string().min(1).max(2000),
   isCorrect: z.boolean().default(false),
@@ -271,6 +285,7 @@ const bucketSortConfigSchema = z
     instructions: instructionsSchema,
     buckets: z.array(z.string().trim().min(1).max(120)).min(2).max(8),
     ...questionPenaltySchema,
+    ...questionHintSchema,
   })
   .strict();
 
@@ -278,6 +293,7 @@ const plainQuestionConfigSchema = z
   .object({
     instructions: instructionsSchema,
     ...questionPenaltySchema,
+    ...questionHintSchema,
   })
   .strict();
 
@@ -291,6 +307,7 @@ export const terminalQuestionConfigSchema = z
     instructions: instructionsSchema,
     wrongPenalty: questionPenaltySchema.wrongPenalty,
     guessPenalty: z.number().int().min(0).max(1000).optional(),
+    ...questionHintSchema,
     terminal: z
       .object({
         /** `lab_images.image_id` the terminal runs. */

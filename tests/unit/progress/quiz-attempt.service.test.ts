@@ -149,6 +149,7 @@ vi.mock('../../../src/features/gamification/services/award.service', async (impo
       withUserLock: vi.fn(),
       apply: vi.fn(),
       balance: vi.fn(),
+      hasKey: vi.fn(),
     },
   };
 });
@@ -276,6 +277,7 @@ beforeEach(() => {
     applied: true, historyId: 1, pointsChange: input.points, balance: 100,
   })) as never);
   vi.mocked(awardService.balance).mockResolvedValue(100 as never);
+  vi.mocked(awardService.hasKey).mockResolvedValue(false as never);
   vi.mocked(courseAccessService.getCourseAccess).mockResolvedValue({ canAccess: true, reason: 'free', message: null } as never);
   vi.mocked(labsRepository.findAnyActiveInstanceForUser).mockResolvedValue(null as never);
   vi.mocked(labService.describeRuntime).mockResolvedValue({ terminalWsUrl: 'wss://t/77', services: [], status: 'running' } as never);
@@ -620,21 +622,210 @@ describe('QuizAttemptService.complete', () => {
 });
 
 describe('QuizAttemptService.getReview', () => {
-  it('409s QUIZ_NOT_PASSED until the quiz is passed', async () => {
-    fake.s.attempts = [openAttempt({ completedAt: new Date(), score: 10 })];
-    await expect(makeService().service.getReview(USER, ATTEMPT)).rejects.toMatchObject({ statusCode: 409, errors: [{ code: 'QUIZ_NOT_PASSED' }] });
+  it('409s ATTEMPT_NOT_COMPLETED while the attempt is still open (no peeking at the answers)', async () => {
+    fake.s.attempts = [openAttempt()];
+    await expect(makeService().service.getReview(USER, ATTEMPT)).rejects.toMatchObject({ statusCode: 409, errors: [{ code: 'ATTEMPT_NOT_COMPLETED' }] });
   });
 
   it('returns correct answers and explanations once passed', async () => {
     fake.s.attempts = [openAttempt({ completedAt: new Date(), score: 80, isPassed: true })];
-    const repo = makeRepo();
-    repo.hasPassedQuizAttempt.mockResolvedValue(true);
-    const review = await makeService(repo).service.getReview(USER, ATTEMPT);
+    const review = await makeService().service.getReview(USER, ATTEMPT);
     const byId = new Map(review.questions.map((x) => [x.questionId, x]));
     expect(byId.get(11)?.correct).toEqual({ answerIds: [111] });
     expect(byId.get(12)?.correct).toEqual({ text: 'ACCEPTED-TEXT' });
     expect(byId.get(14)?.correct).toBeNull();
     expect(byId.get(11)?.explanation).toBe('EXPLAIN-11');
+  });
+
+  it('also reviews a FAILED completed attempt, in the learner order with positions and the stored responses', async () => {
+    fake.s.attempts = [openAttempt({ completedAt: new Date(), score: 10, isPassed: false })];
+    fake.s.userAnswers = [{
+      userAnswerId: 1, attemptId: ATTEMPT, questionId: 11, answerId: 112, answerText: JSON.stringify({ type: 'choice', answerId: 112 }),
+      isCorrect: false, pointsEarned: 0, answeredAt: new Date(),
+    }];
+    const review = await makeService().service.getReview(USER, ATTEMPT);
+    const order = orderQuestions(ATTEMPT, [11, 12, 13, 14, 15]);
+    expect(review.questions.map((x) => x.questionId)).toEqual(order);
+    expect(review.questions.map((x) => x.position)).toEqual([1, 2, 3, 4, 5]);
+    const first = review.questions.find((x) => x.questionId === 11);
+    expect(first).toMatchObject({ isCorrect: false, yourResponse: { type: 'choice', answerId: 112 }, correct: { answerIds: [111] } });
+    expect(review.questions.find((x) => x.questionId === 12)).toMatchObject({ yourResponse: null, isCorrect: false });
+  });
+
+  it('finalizes an open attempt past its deadline and then reviews it', async () => {
+    fake.s.quiz = quizMeta({ timeLimitMinutes: 1 });
+    fake.s.attempts = [openAttempt({ startedAt: new Date(NOW - 5 * 60_000) })];
+    const review = await makeService().service.getReview(USER, ATTEMPT);
+    expect(review.questions).toHaveLength(5);
+    expect(activityLogService.recordEvent).toHaveBeenCalledWith(USER, 'QUIZ_FAILED', expect.anything(), expect.anything());
+  });
+});
+
+describe('answer DTO: correct answer and echoed response', () => {
+  const extraQuestions = () => [
+    q(16, 'ordering', 10, { wrongPenalty: 0 }),
+    q(17, 'bucket_sort', 10, { wrongPenalty: 0, buckets: ['Fast', 'Slow'] }),
+    q(18, 'multiple_select', 10, { wrongPenalty: 0 }),
+  ];
+  const extraAnswers = () => [
+    answer(16, 161, 'First', true, 1), answer(16, 162, 'Second', true, 2), answer(16, 163, 'Third', true, 3),
+    answer(17, 171, 'SSD', true, 1), answer(17, 172, 'Tape', true, 2),
+    answer(18, 181, 'A', true, 1), answer(18, 182, 'B', false, 2), answer(18, 183, 'C', true, 3),
+  ];
+
+  beforeEach(() => {
+    fake.s.attempts = [openAttempt()];
+    fake.s.questions = [...baseQuestions(), ...extraQuestions()];
+    fake.s.answerRows = [...baseAnswers(), ...extraAnswers()];
+  });
+
+  it('returns the correct answer with the submit result, in the review shape, per question type', async () => {
+    const { service } = makeService();
+    const choice = await service.submitAnswer(USER, ATTEMPT, { questionId: 11, response: { type: 'choice', answerId: 112 } });
+    expect(choice).toMatchObject({ isCorrect: false, correct: { answerIds: [111] }, yourResponse: { type: 'choice', answerId: 112 } });
+
+    const text = await service.submitAnswer(USER, ATTEMPT, { questionId: 12, response: { type: 'text', text: 'nope' } });
+    expect(text.correct).toEqual({ text: 'ACCEPTED-TEXT' });
+    expect(text.yourResponse).toEqual({ type: 'text', text: 'nope' });
+
+    const multi = await service.submitAnswer(USER, ATTEMPT, { questionId: 18, response: { type: 'multi', answerIds: [181] } });
+    expect(multi.correct).toEqual({ answerIds: [181, 183] });
+
+    const ordering = await service.submitAnswer(USER, ATTEMPT, { questionId: 16, response: { type: 'ordering', answerIds: [163, 162, 161] } });
+    expect(ordering.isCorrect).toBe(false);
+    expect(ordering.correct).toEqual({ orderedAnswerIds: [161, 162, 163] });
+
+    const buckets = await service.submitAnswer(USER, ATTEMPT, {
+      questionId: 17, response: { type: 'buckets', placements: [{ answerId: 171, bucket: 2 }, { answerId: 172, bucket: 1 }] },
+    });
+    expect(buckets.correct).toEqual({ placements: [{ answerId: 171, bucket: 1 }, { answerId: 172, bucket: 2 }] });
+  });
+
+  it('has no correct answer for terminal check questions', async () => {
+    fake.s.staged = [{ details: { attemptId: ATTEMPT, questionId: 14, instanceId: 77, historyCount: 10 }, createdAt: new Date() }];
+    vi.mocked(labCheckService.evaluate).mockResolvedValue({ passed: false } as never);
+    const result = await makeService().service.submitAnswer(USER, ATTEMPT, { questionId: 14, response: { type: 'terminal_check' } });
+    expect(result.correct).toBeNull();
+    expect(JSON.stringify(result)).not.toContain('CHECKSECRET');
+  });
+
+  it('never puts the correct answer in an unanswered question payload, but echoes it for locked answers', async () => {
+    fake.s.userAnswers = [{
+      userAnswerId: 1, attemptId: ATTEMPT, questionId: 11, answerId: 112, answerText: JSON.stringify({ type: 'choice', answerId: 112 }),
+      isCorrect: false, pointsEarned: 0, answeredAt: new Date('2026-02-01T10:00:00Z'),
+    }];
+    const { attempt } = await makeService().service.getAttempt(USER, ATTEMPT);
+    const byId = new Map(attempt.questions.map((x) => [x.questionId, x]));
+    expect(byId.get(11)?.response).toMatchObject({
+      isCorrect: false, yourResponse: { type: 'choice', answerId: 112 }, correct: { answerIds: [111] },
+    });
+    for (const question of attempt.questions.filter((x) => x.questionId !== 11)) {
+      expect(question.response).toBeNull();
+      expect(deepKeys(question).has('correct')).toBe(false);
+      expect(deepKeys(question).has('yourResponse')).toBe(false);
+    }
+  });
+
+  it('treats a stored answer that is not a JSON response as no echo', async () => {
+    fake.s.userAnswers = [{
+      userAnswerId: 1, attemptId: ATTEMPT, questionId: 11, answerId: 112, answerText: 'plain', isCorrect: false, pointsEarned: 0, answeredAt: new Date(),
+    }];
+    const { attempt } = await makeService().service.getAttempt(USER, ATTEMPT);
+    expect(attempt.questions.find((x) => x.questionId === 11)?.response?.yourResponse).toBeNull();
+  });
+});
+
+describe('result breakdown labels', () => {
+  it('carries the question text and the learner position, ordered by position, and allows review for a failed attempt', async () => {
+    fake.s.attempts = [openAttempt()];
+    const result = await makeService().service.complete(USER, ATTEMPT);
+    const order = orderQuestions(ATTEMPT, [11, 12, 13, 14, 15]);
+    expect(result.isPassed).toBe(false);
+    expect(result.reviewAvailable).toBe(true);
+    expect(result.breakdown.map((item) => item.questionId)).toEqual(order);
+    expect(result.breakdown.map((item) => item.position)).toEqual([1, 2, 3, 4, 5]);
+    for (const item of result.breakdown) {
+      expect(item.questionText).toBe(`Question ${item.questionId}`);
+    }
+  });
+});
+
+describe('question hints', () => {
+  const HINT_TEXT = 'Think about the file mode.';
+  beforeEach(() => {
+    fake.s.attempts = [openAttempt()];
+    fake.s.questions = [
+      q(11, 'multiple_choice', 10, { wrongPenalty: 2, hint: HINT_TEXT }),
+      q(12, 'fill_blank', 10, { wrongPenalty: 0, hint: HINT_TEXT, hintCost: 3 }),
+      q(15, 'multiple_choice', 10, { wrongPenalty: 0 }),
+    ];
+    fake.s.answerRows = baseAnswers().filter((a) => [11, 12, 15].includes(a.questionId));
+  });
+
+  it('lists the hint cost but never the hint text before it is revealed', async () => {
+    const { attempt } = await makeService().service.getAttempt(USER, ATTEMPT);
+    const byId = new Map(attempt.questions.map((x) => [x.questionId, x]));
+    expect(byId.get(11)?.hint).toEqual({ cost: 1, text: null });
+    expect(byId.get(12)?.hint).toEqual({ cost: 3, text: null });
+    expect(byId.get(15)?.hint).toBeNull();
+    expect(JSON.stringify(attempt)).not.toContain(HINT_TEXT);
+  });
+
+  it('reveals the hint and charges the default 1 XP as a keyed penalty row', async () => {
+    const result = await makeService().service.revealHint(USER, ATTEMPT, 11);
+    expect(result).toMatchObject({ questionId: 11, hint: HINT_TEXT, cost: 1, xp: { delta: -1, balance: 100 } });
+    expect(awardService.apply).toHaveBeenCalledTimes(1);
+    expect(awardService.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      userId: USER, points: -1, sourceType: 'penalty', key: `quiz_hint:${ATTEMPT}:11`,
+    }));
+  });
+
+  it('uses the configured hintCost', async () => {
+    const result = await makeService().service.revealHint(USER, ATTEMPT, 12);
+    expect(result.cost).toBe(3);
+    expect(awardService.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ points: -3, key: `quiz_hint:${ATTEMPT}:12` }));
+  });
+
+  it('is idempotent: a repeat reveal writes nothing new (the award key already exists)', async () => {
+    vi.mocked(awardService.apply).mockResolvedValue({ applied: false, historyId: null, pointsChange: 0, balance: 100 } as never);
+    vi.mocked(awardService.hasKey).mockResolvedValue(true as never);
+    const result = await makeService().service.revealHint(USER, ATTEMPT, 11);
+    expect(result).toMatchObject({ hint: HINT_TEXT, xp: { delta: 0 } });
+  });
+
+  it('persists revealed hints in the attempt payload from the ledger row', async () => {
+    fake.s.penaltyRows = [{ description: `[k:quiz_hint:${ATTEMPT}:11] Hint used: Linux quiz`, pointsChange: -1 }];
+    const { attempt } = await makeService().service.getAttempt(USER, ATTEMPT);
+    const byId = new Map(attempt.questions.map((x) => [x.questionId, x]));
+    expect(byId.get(11)?.hint).toEqual({ cost: 1, text: HINT_TEXT });
+    expect(byId.get(12)?.hint).toEqual({ cost: 3, text: null });
+  });
+
+  it('counts hint costs in the result penalties total', async () => {
+    fake.s.penaltyRows = [{ description: `[k:quiz_hint:${ATTEMPT}:11] Hint used: Linux quiz`, pointsChange: -1 }];
+    const result = await makeService().service.complete(USER, ATTEMPT);
+    expect(result.penaltiesTotal).toBe(1);
+  });
+
+  it('404s a question without a hint and refuses a question that was already answered', async () => {
+    const { service } = makeService();
+    await expect(service.revealHint(USER, ATTEMPT, 15)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(service.revealHint(USER, ATTEMPT, 999)).rejects.toMatchObject({ statusCode: 404, errors: [{ code: 'QUESTION_NOT_IN_ATTEMPT' }] });
+    fake.s.userAnswers = [{ userAnswerId: 1, attemptId: ATTEMPT, questionId: 11, answerId: 111, answerText: '{}', isCorrect: true, pointsEarned: 10 }];
+    await expect(service.revealHint(USER, ATTEMPT, 11)).rejects.toMatchObject({ statusCode: 409, errors: [{ code: 'QUESTION_ALREADY_ANSWERED' }] });
+    expect(awardService.apply).not.toHaveBeenCalled();
+  });
+
+  it('refuses a hint on a closed attempt', async () => {
+    fake.s.attempts = [openAttempt({ completedAt: new Date(NOW - 1000), score: 10 })];
+    await expect(makeService().service.revealHint(USER, ATTEMPT, 11)).rejects.toMatchObject({ errors: [{ code: 'ATTEMPT_CLOSED' }] });
+  });
+
+  it('refuses a hint after the deadline with QUIZ_TIME_EXPIRED', async () => {
+    fake.s.quiz = quizMeta({ timeLimitMinutes: 1 });
+    fake.s.attempts = [openAttempt({ startedAt: new Date(NOW - 5 * 60_000) })];
+    await expect(makeService().service.revealHint(USER, ATTEMPT, 11)).rejects.toMatchObject({ errors: [{ code: 'QUIZ_TIME_EXPIRED' }] });
+    expect(awardService.apply).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ key: `quiz_hint:${ATTEMPT}:11` }));
   });
 });
 
