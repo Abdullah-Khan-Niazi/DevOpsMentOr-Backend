@@ -88,7 +88,8 @@ describe('LabImageService.sync (engine images to lab_images)', () => {
       reference: 'devopsmentor/tc-docker:1',
       toolchain: 'docker',
       requiresSysbox: true,
-      exposedPorts: [{ port: 8080, label: 'App' }],
+      // docker is a terminal-only toolchain: the image label's 8080 is a dead port and is dropped
+      exposedPorts: [],
       isActive: true,
     }));
     expect(repo.deactivateMissing).toHaveBeenCalledWith(['devopsmentor/tc-base:1', 'devopsmentor/tc-docker:1']);
