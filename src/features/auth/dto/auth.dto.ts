@@ -91,7 +91,7 @@ export interface AuthSessionBodyDto {
 export type OAuthProvider = 'google' | 'github';
 
 export type OAuthCallbackResultDto =
-  | { kind: 'session'; auth: AuthResponseDto }
+  | { kind: 'session'; ticket: string }
   | { kind: 'pending'; ticket: string };
 
 export type OAuthIntent = 'login' | 'signup';

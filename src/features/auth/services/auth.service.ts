@@ -1,5 +1,5 @@
 import { eq, sql } from 'drizzle-orm';
-import { randomBytes, randomInt } from 'crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import {
   BadRequestError,
   ConflictError,
@@ -64,7 +64,13 @@ import type { ILoginHistoryRepository } from '../repositories/login-history.repo
 import { loginHistoryRepository } from '../repositories/login-history.repository';
 
 import { OAuthFlowError } from './oauth.service';
-import { createPendingOAuth, consumePendingOAuth, peekPendingOAuth } from '../repositories/oauth-pending.repository';
+import {
+  createPendingOAuth,
+  consumePendingOAuth,
+  peekPendingOAuth,
+  createOAuthSessionTicket,
+  consumeOAuthSessionTicket,
+} from '../repositories/oauth-pending.repository';
 import { orgService } from '../../orgs/services/org.service';
 import { classService } from '../../orgs/services/class.service';
 import { invitationRepository } from '../../orgs/repositories/invitation.repository';
@@ -916,7 +922,7 @@ export class AuthService {
    */
   async oauthCallback(
     oauthUser: OAuthUserInfo,
-    context: { redirect: string },
+    context: { redirect: string; clientChallenge?: string },
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<OAuthCallbackResultDto> {
     if (!oauthUser.emailVerified) {
@@ -946,8 +952,19 @@ export class AuthService {
           .where(eq(users.userId, existingUser.userId));
       }
 
-      const tokens = await this.createSession(existingUser, oauthUser.provider, meta, true);
-      return { kind: 'session', auth: { user: this.userSvc.toResponse(existingUser), tokens } };
+      // The session is not created here. The callback only proves who the user is; the browser tab that
+      // started the flow redeems this ticket (with its secret verifier) over a normal API call, exactly
+      // like a password login, so nothing depends on cookies set during the provider redirect.
+      if (!context.clientChallenge) {
+        throw new OAuthFlowError('state_mismatch');
+      }
+      const ticket = await createOAuthSessionTicket({
+        userId: existingUser.userId,
+        provider: oauthUser.provider,
+        challenge: context.clientChallenge,
+        redirect: context.redirect,
+      });
+      return { kind: 'session', ticket };
     }
 
     const ticket = await createPendingOAuth({
@@ -962,6 +979,36 @@ export class AuthService {
     });
 
     return { kind: 'pending', ticket };
+  }
+
+  /**
+   * Redeems the single-use ticket from the provider callback. The caller must hold the secret verifier
+   * whose S256 hash the flow was started with, so a ticket that leaks (history, logs, a forwarded link)
+   * cannot be used from any other browser.
+   */
+  async completeOAuthLogin(
+    input: { ticket: string; verifier: string },
+    meta?: { ipAddress?: string; userAgent?: string },
+  ): Promise<AuthResponseDto> {
+    const invalid = () =>
+      new BadRequestError('Your sign in expired. Please sign in with your provider again.', [
+        { code: ERROR_CODES.OAUTH_SESSION_INVALID },
+      ]);
+
+    const record = await consumeOAuthSessionTicket(input.ticket);
+    if (!record) throw invalid();
+
+    const expected = Buffer.from(record.challenge);
+    const actual = Buffer.from(createHash('sha256').update(input.verifier).digest('base64url'));
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+      throw invalid();
+    }
+
+    const user = await this.usersRepo.findById(record.userId);
+    if (!user || getUserStatus(user) !== UserStatus.ACTIVE) throw invalid();
+
+    const tokens = await this.createSession(user, record.provider, meta, true);
+    return { user: this.userSvc.toResponse(user), tokens };
   }
 
   /** Pending profile for the completion form; does not consume the ticket. */

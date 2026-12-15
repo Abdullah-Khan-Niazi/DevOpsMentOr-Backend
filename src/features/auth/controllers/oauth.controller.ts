@@ -3,9 +3,10 @@ import { env } from '../../../app/config/env';
 import { HTTP_STATUS } from '../../../shared/constants';
 import { logger } from '../../../shared/logger';
 import { sendSuccess } from '../../../shared/utils';
-import { readCookie, setAuthCookies } from '../../../shared/utils/auth-cookies';
+import { readCookie } from '../../../shared/utils/auth-cookies';
 import type { OAuthIntent, OAuthProvider } from '../dto/auth.dto';
 import { consumeOAuthState, saveOAuthState } from '../repositories/oauth-state.repository';
+import { oAuthClientChallengeSchema } from '../validators/auth.validator';
 import { authService } from '../services/auth.service';
 import { OAuthFlowError, oauthService, type OAuthErrorCode } from '../services/oauth.service';
 
@@ -65,10 +66,24 @@ export class OAuthController {
       return;
     }
 
+    // The browser tab that starts the flow commits to a secret (S256 challenge). Only that tab can
+    // later redeem the sign-in ticket, so a ticket cannot be planted in someone else's browser.
+    const challenge = oAuthClientChallengeSchema.safeParse(queryString(req.query.challenge));
+    if (!challenge.success) {
+      res.redirect(302, errorUrl('state_mismatch'));
+      return;
+    }
+
     const state = oauthService.generateState();
     const pkce = provider === 'google' ? oauthService.generatePkce() : null;
 
-    await saveOAuthState(state, { provider, intent, redirect, verifier: pkce?.verifier });
+    await saveOAuthState(state, {
+      provider,
+      intent,
+      redirect,
+      verifier: pkce?.verifier,
+      clientChallenge: challenge.data,
+    });
     res.cookie(STATE_COOKIE, state, { ...cookieOptions(), maxAge: STATE_COOKIE_MAX_AGE_MS });
     res.redirect(302, oauthService.buildAuthorizeUrl(provider, state, pkce?.challenge));
   }
@@ -111,18 +126,17 @@ export class OAuthController {
         throw new OAuthFlowError('provider_error');
       }
 
-      const result = await authService.oauthCallback(info, { redirect: record.redirect }, {
+      const result = await authService.oauthCallback(info, { redirect: record.redirect, clientChallenge: record.clientChallenge }, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       });
 
       clear();
       if (result.kind === 'session') {
-        setAuthCookies(res, {
-          refreshToken: result.auth.tokens.refreshToken,
-          refreshExpiresAt: result.auth.tokens.refreshExpiresAt,
-        });
-        res.redirect(302, completeUrl({ status: 'success', redirect: record.redirect }));
+        res.redirect(
+          302,
+          completeUrl({ status: 'success', ticket: result.ticket, redirect: record.redirect }),
+        );
         return;
       }
       res.redirect(302, completeUrl({ status: 'pending', ticket: result.ticket }));

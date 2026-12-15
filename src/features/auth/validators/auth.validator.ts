@@ -113,6 +113,20 @@ export const oAuthStartQuerySchema = z
   })
   .strip();
 
+/** Browser-held secret (43-128 base64url chars) whose S256 hash was sent when the flow started. */
+const oauthVerifier = z.string().regex(/^[A-Za-z0-9_-]{43,128}$/, 'Invalid verifier.');
+
+/** `POST /auth/oauth/session`: redeem the callback ticket for a session. */
+export const oAuthSessionSchema = z
+  .object({
+    ticket: z.string().regex(/^[0-9a-f]{48}$/, 'Invalid ticket.'),
+    verifier: oauthVerifier,
+  })
+  .strip();
+
+/** `start` query: S256 challenge (43 base64url chars). */
+export const oAuthClientChallengeSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+
 export const oAuthTicketParamSchema = z.object({ ticket: z.string().regex(/^[0-9a-f]{48}$/, 'Invalid ticket.') });
 
 const optionalOAuthFullName = z

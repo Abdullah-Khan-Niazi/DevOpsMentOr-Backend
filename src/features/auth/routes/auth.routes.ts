@@ -21,6 +21,7 @@ import {
   logoutAllSchema,
   logoutSchema,
   oAuthCompleteSchema,
+  oAuthSessionSchema,
   oAuthProviderParamSchema,
   oAuthTicketParamSchema,
   refreshTokenSchema,
@@ -156,6 +157,13 @@ authRoutes.get('/oauth/pending/:ticket', authLimiter, validateRequest(oAuthTicke
 authRoutes.get('/oauth/:provider/start', authLimiter, validateRequest(oAuthProviderParamSchema, 'params'), asyncHandler((req, res) => oauthController.start(req, res)));
 
 authRoutes.get('/oauth/:provider/callback', authLimiter, asyncHandler((req, res) => oauthController.callback(req, res)));
+
+authRoutes.post(
+  '/oauth/session',
+  authLimiter,
+  validateRequest(oAuthSessionSchema, 'body'),
+  asyncHandler((req, res) => authController.oauthSession(req, res)),
+);
 
 authRoutes.post(
   '/oauth/complete',
