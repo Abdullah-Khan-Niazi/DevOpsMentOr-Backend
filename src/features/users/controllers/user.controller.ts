@@ -82,6 +82,9 @@ export class UserController {
 
   async getMySkills(req: Request, res: Response): Promise<Response> {
     const userId = Number(req.user?.sub);
+    if (!req.user?.permissions.includes(PERMISSIONS.USERS_SKILLS_MANAGE)) {
+      return sendSuccess(res, [], 'Skills retrieved successfully.');
+    }
     const skills = await userService.getMySkills(userId);
     return sendSuccess(res, skills, 'Skills retrieved successfully.');
   }

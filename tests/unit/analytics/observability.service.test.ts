@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { loadSeededPlans } from '../../helpers/plan-catalog';
+
+beforeAll(loadSeededPlans);
 
 vi.mock('../../../src/app/cache/redis', () => ({
   redisClient: { pipeline: vi.fn(), get: vi.fn(), set: vi.fn() },

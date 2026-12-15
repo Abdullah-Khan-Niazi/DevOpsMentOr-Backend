@@ -20,6 +20,12 @@ export class AdminInviteController {
     return sendSuccess(res, null, 'Admin account created successfully.', HTTP_STATUS.OK);
   }
 
+  async preview(req: Request, res: Response): Promise<Response> {
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const preview = await adminInviteService.previewInvite(token);
+    return sendSuccess(res, preview, 'Invitation retrieved.', HTTP_STATUS.OK);
+  }
+
   async revoke(req: Request, res: Response): Promise<Response> {
     const inviteId = req.params.inviteId as string;
     await adminInviteService.revokeInvite(inviteId);

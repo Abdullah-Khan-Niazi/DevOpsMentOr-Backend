@@ -1,6 +1,7 @@
 import type { AnalyticsOverviewDto, ActivityTrendDto, DetailedAnalyticsDto } from '../dto/analytics.dto';
 import type { IAnalyticsRepository } from '../repositories/analytics.repository';
 import { analyticsRepository } from '../repositories/analytics.repository';
+import { fillActivityTrend } from './activity-trend';
 import { systemTelemetryService } from '../../../shared/services/system-telemetry.service';
 
 /**
@@ -56,16 +57,7 @@ export class AnalyticsService {
   /** OPS-42: daily activity trend over the requested window. */
   async getActivityTrend(days: number): Promise<ActivityTrendDto> {
     const rows = await this.deps.repo.getActivityTrend(days);
-    return {
-      days,
-      data: rows.map((row) => ({
-        date: row.date,
-        activeUsers: row.activeUsers,
-        newSignups: row.newSignups,
-        courseCompletions: row.courseCompletions,
-        pointsAwarded: row.pointsAwarded,
-      })),
-    };
+    return { days, data: fillActivityTrend(rows, days) };
   }
 
   /** Granular platform analytics for admin deep-dive (funnel, heatmaps, pwnbox telemetry). */
@@ -75,8 +67,8 @@ export class AnalyticsService {
       this.deps.repo.getUserFunnel(),
       this.deps.repo.getCountryDistribution(),
       this.deps.repo.getSubscriptionBreakdown(),
-      this.deps.repo.getActivityHeatmap(84),
-      this.deps.repo.getMultiMetricHeatmaps(84),
+      this.deps.repo.getActivityHeatmap(371),
+      this.deps.repo.getMultiMetricHeatmaps(371),
       this.deps.repo.getPwnboxStats(),
       systemTelemetryService.getUserSessionTelemetry(),
     ]);

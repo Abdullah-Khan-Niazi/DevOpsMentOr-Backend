@@ -15,15 +15,14 @@ import {
   users,
 } from '../../../app/database/schema';
 import { ROLES } from '../../../shared/constants';
+import { buildFunnel, buildUserSegmentation } from './admin-dashboard.metrics';
 import type {
   AdminDashboardKpis,
   AuditLogListItem,
-  FunnelStageDto,
   HourlyActivityPoint,
   KpiSparklinesDto,
   PeakActivityPointDto,
   SubscriptionBreakdownDto,
-  UserSegmentationItemDto,
 } from '../dto/admin.dto';
 
 export interface IAdminDashboardRepository {
@@ -37,12 +36,30 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
+    // One row per user with the rank of their highest role (see PRIMARY_ROLE_SEGMENTS);
+    // users without any role rank last (guest).
+    const primaryRoleRank = db
+      .select({
+        userId: users.userId,
+        rank: sql<number>`MIN(CASE ${roles.roleName}
+          WHEN ${ROLES.PLATFORM_ADMIN} THEN 1
+          WHEN ${ROLES.ORG_ADMIN} THEN 2
+          WHEN ${ROLES.PROFESSOR} THEN 3
+          WHEN ${ROLES.ORG_STUDENT} THEN 4
+          WHEN ${ROLES.INDIVIDUAL_LEARNER} THEN 5
+          ELSE 6 END)`.as('primary_rank'),
+      })
+      .from(users)
+      .leftJoin(userRoles, eq(userRoles.userId, users.userId))
+      .leftJoin(roles, eq(roles.roleId, userRoles.roleId))
+      .groupBy(users.userId)
+      .as('primary_role_rank');
+
     const [
       totalUsersRow,
       individualRow,
       studentsRow,
-      orgAdminsRow,
-      platformAdminsRow,
+      segmentRows,
       activeRow,
       organizationsRow,
       pwnboxStats,
@@ -74,17 +91,9 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
         .innerJoin(roles, eq(roles.roleId, userRoles.roleId))
         .where(eq(roles.roleName, ROLES.ORG_STUDENT)),
       db
-        .select({ value: count(users.userId) })
-        .from(users)
-        .innerJoin(userRoles, eq(userRoles.userId, users.userId))
-        .innerJoin(roles, eq(roles.roleId, userRoles.roleId))
-        .where(eq(roles.roleName, ROLES.ORG_ADMIN)),
-      db
-        .select({ value: count(users.userId) })
-        .from(users)
-        .innerJoin(userRoles, eq(userRoles.userId, users.userId))
-        .innerJoin(roles, eq(roles.roleId, userRoles.roleId))
-        .where(eq(roles.roleName, ROLES.PLATFORM_ADMIN)),
+        .select({ rank: primaryRoleRank.rank, value: count() })
+        .from(primaryRoleRank)
+        .groupBy(primaryRoleRank.rank),
       db
         .select({ value: sql<number>`COUNT(DISTINCT ${users.userId})` })
         .from(users)
@@ -93,7 +102,8 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
         .innerJoin(loginHistory, eq(loginHistory.userId, users.userId))
         .where(
           and(
-            eq(roles.roleName, ROLES.INDIVIDUAL_LEARNER),
+            // Learners are individual learners and organization students alike.
+            or(eq(roles.roleName, ROLES.INDIVIDUAL_LEARNER), eq(roles.roleName, ROLES.ORG_STUDENT)),
             eq(users.isActive, true),
             eq(users.isBanned, false),
             gte(loginHistory.createdAt, thirtyDaysAgo),
@@ -106,6 +116,11 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
           count: count(),
         })
         .from(pwnboxInstances)
+        // An errored environment is only "failing" while it is recent; older errors are history,
+        // not a live fault, so they must not inflate the dashboard forever.
+        .where(
+          sql`(${pwnboxInstances.status} <> 'error' OR ${pwnboxInstances.createdAt} >= (NOW() - INTERVAL 24 HOUR))`,
+        )
         .groupBy(pwnboxInstances.status),
       db
         .select({
@@ -116,7 +131,8 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
         .where(eq(pwnboxInstances.status, 'running')),
       db
         .select({
-          avgDuration: sql<number>`COALESCE(AVG(TIMESTAMPDIFF(MINUTE, ${pwnboxInstances.startedAt}, COALESCE(${pwnboxInstances.terminatedAt}, ${pwnboxInstances.expiresAt}, NOW()))), 0)`,
+          // Sessions with a missing start or an inverted end time are ignored (AVG skips NULLs).
+          avgDuration: sql<number>`COALESCE(AVG(CASE WHEN ${pwnboxInstances.startedAt} IS NOT NULL AND COALESCE(${pwnboxInstances.terminatedAt}, ${pwnboxInstances.expiresAt}, NOW()) >= ${pwnboxInstances.startedAt} THEN TIMESTAMPDIFF(MINUTE, ${pwnboxInstances.startedAt}, COALESCE(${pwnboxInstances.terminatedAt}, ${pwnboxInstances.expiresAt}, NOW())) END), 0)`,
         })
         .from(pwnboxInstances),
       db
@@ -148,9 +164,26 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
         })
         .from(loginHistory)
         .groupBy(sql`HOUR(${loginHistory.createdAt})`),
-      db.select({ value: sql<number>`COUNT(DISTINCT ${userProgress.userId})` }).from(userProgress),
-      db.select({ value: sql<number>`COUNT(DISTINCT ${pwnboxInstances.userId})` }).from(pwnboxInstances),
-      db.select({ value: sql<number>`COUNT(DISTINCT ${certificates.userId})` }).from(certificates),
+      // Funnel stages are nested: learners (any activity) >= lab users >= certified lab users.
+      db
+        .select({ value: sql<number>`COUNT(*)` })
+        .from(users)
+        .where(
+          sql`${users.userId} IN (SELECT ${userProgress.userId} FROM ${userProgress})
+            OR ${users.userId} IN (SELECT ${pwnboxInstances.userId} FROM ${pwnboxInstances})
+            OR ${users.userId} IN (SELECT ${certificates.userId} FROM ${certificates})`,
+        ),
+      db
+        .select({ value: sql<number>`COUNT(*)` })
+        .from(users)
+        .where(sql`${users.userId} IN (SELECT ${pwnboxInstances.userId} FROM ${pwnboxInstances})`),
+      db
+        .select({ value: sql<number>`COUNT(*)` })
+        .from(users)
+        .where(
+          sql`${users.userId} IN (SELECT ${pwnboxInstances.userId} FROM ${pwnboxInstances})
+            AND ${users.userId} IN (SELECT ${certificates.userId} FROM ${certificates})`,
+        ),
       db
         .select({
           date: sql<string>`DATE(${users.createdAt})`,
@@ -239,7 +272,8 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
     const eAmpm = peakEndPkt >= 12 ? 'PM' : 'AM';
     const s12 = peakStartPkt % 12 === 0 ? 12 : peakStartPkt % 12;
     const e12 = peakEndPkt % 12 === 0 ? 12 : peakEndPkt % 12;
-    const peakHourStr = `${s12}:00 ${sAmpm} - ${e12}:00 ${eAmpm} PKT`;
+    // No logins at all: there is no peak to report (the UI hides an empty value).
+    const peakHourStr = maxHourCount > 0 ? `${s12}:00 ${sAmpm} - ${e12}:00 ${eAmpm} PKT` : '';
 
     // 7-day and 30-day daily activity density curves (PKT)
     const sevenDayMap = new Map<string, number>();
@@ -325,63 +359,19 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
       learners: toSparklineLevels(active5d, [3, 2, 4, 3, 5]),
     };
 
-    // User segmentation for the hatched pie chart
-    const safeTotal = Math.max(totalUsers, 1);
+    // User segmentation for the hatched pie chart: one bucket per user (primary role).
     const indCount = individualRow[0]?.value ?? 0;
     const studCount = studentsRow[0]?.value ?? 0;
-    const orgAdminCount = orgAdminsRow[0]?.value ?? 0;
-    const platAdminCount = platformAdminsRow[0]?.value ?? 0;
+    const userSegmentation = buildUserSegmentation(segmentRows);
 
-    const userSegmentation: UserSegmentationItemDto[] = [
-      {
-        segment: 'Individual Learners',
-        count: indCount,
-        percentage: Math.round((indCount / safeTotal) * 100),
-      },
-      {
-        segment: 'University Students',
-        count: studCount,
-        percentage: Math.round((studCount / safeTotal) * 100),
-      },
-      {
-        segment: 'Organization Admins',
-        count: orgAdminCount,
-        percentage: Math.round((orgAdminCount / safeTotal) * 100),
-      },
-      {
-        segment: 'Platform Admins',
-        count: platAdminCount,
-        percentage: Math.round((platAdminCount / safeTotal) * 100),
-      },
-    ];
-
-    // Conversion funnel
-    const curriculumLearners = curriculumLearnersRow[0]?.value ?? 0;
-    const labPractitioners = labPractitionersRow[0]?.value ?? 0;
-    const certifiedGrads = certifiedGradsRow[0]?.value ?? 0;
-
-    const funnel: FunnelStageDto[] = [
-      {
-        stage: 'Platform Registrations',
-        count: totalUsers,
-        percentage: 100,
-      },
-      {
-        stage: 'Curriculum Learners',
-        count: curriculumLearners,
-        percentage: Math.min(100, Math.round((curriculumLearners / safeTotal) * 100)),
-      },
-      {
-        stage: 'Lab Practitioners',
-        count: labPractitioners,
-        percentage: Math.min(100, Math.round((labPractitioners / safeTotal) * 100)),
-      },
-      {
-        stage: 'Certified Graduates',
-        count: certifiedGrads,
-        percentage: Math.min(100, Math.round((certifiedGrads / safeTotal) * 100)),
-      },
-    ];
+    // Nested conversion funnel (never grows from one stage to the next).
+    const funnel = buildFunnel({
+      registrations: totalUsers,
+      learners: Number(curriculumLearnersRow[0]?.value ?? 0),
+      labPractitioners: Number(labPractitionersRow[0]?.value ?? 0),
+      certified: Number(certifiedGradsRow[0]?.value ?? 0),
+    });
+    const safeTotal = Math.max(totalUsers, 1);
 
     // Subscription tiers
     const subscriptionBreakdown: SubscriptionBreakdownDto[] = [
@@ -416,13 +406,15 @@ export class AdminDashboardRepository implements IAdminDashboardRepository {
         consumedRamGb: liveCompute.consumedRamGb,
         consumedCpuCores: liveCompute.consumedCpuCores,
         consumedCpuPercent: liveCompute.consumedCpuPercent,
-        avgDurationMinutes: Math.round(Number(pwnboxDuration[0]?.avgDuration ?? 0)),
+        avgDurationMinutes: Math.max(0, Math.round(Number(pwnboxDuration[0]?.avgDuration ?? 0))),
         maxSimultaneousPods: liveCompute.activeContainers + pwnboxCounts.pending,
       },
       telemetry: {
         status: pwnboxCounts.error > 5 ? 'DEGRADED' : 'OPERATIONAL',
-        responseSuccessRate: 99.8,
-        avgLatencyMs: 24,
+        // Placeholders only: AdminDashboardService overlays the measured 24 h figures.
+        responseSuccessRate: 100,
+        avgLatencyMs: 0,
+        requestsObserved: 0,
         uptimeSeconds: Math.floor(process.uptime()),
       },
       hostTelemetry,

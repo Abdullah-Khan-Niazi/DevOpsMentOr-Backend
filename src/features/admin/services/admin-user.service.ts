@@ -4,7 +4,10 @@ import { env } from '../../../app/config/env';
 import { logger } from '../../../shared/logger';
 import { emailService } from '../../../shared/services';
 import { AUDIT_ACTIONS, ROLES } from '../../../shared/constants';
-import { BadRequestError, ForbiddenError, NotFoundError } from '../../../shared/errors';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../../shared/errors';
+import { membershipRepository } from '../../orgs/repositories/membership.repository';
+import { orgRepository } from '../../orgs/repositories/org.repository';
+import { orgService } from '../../orgs/services/org.service';
 import type { AdminActor, AdminListFilter, AdminUserDetailDto, AdminUserListItem, PaginatedAdminData, PlatformAdminDto } from '../dto/admin.dto';
 import type { IAdminUserRepository } from '../repositories/admin-user.repository';
 import { adminUserRepository } from '../repositories/admin-user.repository';
@@ -56,7 +59,7 @@ export class AdminUserService {
       organizationId?: number;
       role?: 'individual_learner' | 'org_admin' | 'professor' | 'org_student' | 'platform_admin';
     },
-  ): Promise<{ sent: number; failed: number }> {
+  ): Promise<{ sent: number; failed: number; failures: Array<{ email: string; reason: string }> }> {
     if (payload.role === 'platform_admin') {
       // Platform admins are invited through the dedicated admin-invite flow,
       // which has its own namespace and confirmation semantics. Member invites
@@ -66,15 +69,50 @@ export class AdminUserService {
       );
     }
 
+    if (payload.type === 'organization' && !payload.organizationId) {
+      throw new BadRequestError('Choose the organization these members are invited to.');
+    }
+
     let sent = 0;
     let failed = 0;
+    const failures: Array<{ email: string; reason: string }> = [];
     const roleToAssign = payload.role ?? (payload.type === 'organization' ? 'org_student' : 'individual_learner');
+    const orgActor = { userId: actor.userId, ipAddress: actor.ipAddress, userAgent: actor.userAgent };
+    const organization = payload.organizationId
+      ? await orgRepository.findById(payload.organizationId)
+      : null;
+    if (payload.type === 'organization' && !organization) {
+      throw new NotFoundError('Organization not found.');
+    }
 
     for (const email of payload.emails) {
       const normalized = email.trim().toLowerCase();
       if (!normalized) continue;
       try {
+        if (payload.type === 'organization' && roleToAssign === 'professor') {
+          // Professors and org admins use their dedicated flows (same tokens, checks and
+          // acceptance rules as invitations sent by the organization itself).
+          await orgService.inviteProfessor(orgActor, payload.organizationId as number, normalized);
+          sent++;
+          continue;
+        }
+        if (payload.type === 'organization' && roleToAssign === 'org_admin') {
+          await orgService.inviteOrgAdmin(orgActor, payload.organizationId as number, normalized);
+          sent++;
+          continue;
+        }
+
+        const existing = await orgRepository.findUserByEmail(normalized);
+        if (
+          existing &&
+          payload.type === 'organization' &&
+          (await membershipRepository.getRoleInOrg(existing.userId, payload.organizationId as number)) !== null
+        ) {
+          throw new ConflictError('This user already belongs to the organization.');
+        }
+
         const token = randomUUID();
+        const expiresAt = new Date(Date.now() + 72 * 3600 * 1000);
         const invitePayload = JSON.stringify({
           email: normalized,
           type: payload.type,
@@ -82,19 +120,29 @@ export class AdminUserService {
           role: roleToAssign,
           invitedBy: actor.userId,
           createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+          expiresAt: expiresAt.toISOString(),
         });
         // Member invites live in their own namespace; the platform-admin
         // accept endpoint only reads `admin_invite:*`, so a member token can
         // never be redeemed for platform privileges.
         await redisClient.set(cacheKeys.userInvite(token), invitePayload, 'EX', 72 * 3600);
 
-        const inviteUrl = `${env.FRONTEND_URL}/register?token=${token}&email=${encodeURIComponent(normalized)}`;
-        await emailService.sendInvitationEmail(normalized, inviteUrl, token);
+        // The enrollment gateway redeems this token (preview, accept, or register).
+        const inviteUrl = `${env.FRONTEND_URL}/enroll/accept?token=${token}`;
+        await emailService.sendInvitationEmail(normalized, inviteUrl, token, {
+          inviterName: 'A platform administrator',
+          organizationName: organization?.name ?? null,
+          roleLabel: payload.type === 'organization' ? 'a student' : 'a learner',
+          expiresAt,
+        });
         sent++;
       } catch (err) {
         logger.error({ err, email: normalized }, 'Failed to dispatch user invite');
         failed++;
+        failures.push({
+          email: normalized,
+          reason: err instanceof Error && err.message ? err.message : 'Could not send this invitation.',
+        });
       }
     }
 
@@ -109,7 +157,7 @@ export class AdminUserService {
       userAgent: actor.userAgent,
     });
 
-    return { sent, failed };
+    return { sent, failed, failures };
   }
 
   async getUserDetail(userId: number): Promise<AdminUserDetailDto> {
@@ -241,6 +289,35 @@ export class AdminUserService {
 
   async listPlatformAdmins(): Promise<PlatformAdminDto[]> {
     return this.admins.listPlatformAdmins();
+  }
+
+  /**
+   * Revoke platform-admin access. The account stays and drops to the default learner role; every
+   * session is signed out. You cannot revoke yourself and the last admin can never be revoked.
+   */
+  async revokePlatformAdmin(actor: AdminActor, targetUserId: number): Promise<{ message: string }> {
+    if (actor.userId === targetUserId) {
+      throw new ForbiddenError('You cannot revoke your own admin access. Ask another admin.');
+    }
+    const admins = await this.admins.listPlatformAdmins();
+    const target = admins.find((a) => a.userId === targetUserId);
+    if (!target) {
+      throw new NotFoundError('That user is not a platform admin.');
+    }
+    if (admins.length <= 1) {
+      throw new ConflictError('The last platform admin cannot be revoked.');
+    }
+    await this.admins.revokePlatformAdmin(targetUserId, actor.userId);
+    await this.audit.record({
+      adminUserId: actor.userId,
+      action: AUDIT_ACTIONS.REVOKE_PLATFORM_ADMIN,
+      targetType: 'user',
+      targetId: targetUserId,
+      changes: { email: target.email, role: { from: ROLES.PLATFORM_ADMIN, to: ROLES.INDIVIDUAL_LEARNER } },
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+    });
+    return { message: 'Platform admin access revoked.' };
   }
 }
 
