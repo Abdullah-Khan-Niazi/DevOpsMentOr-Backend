@@ -10,6 +10,7 @@ export { orgBillingService } from './services/org-billing.service';
 export { entitlementService } from './services/entitlement.service';
 export { planService } from './services/plan.service';
 export { adminBillingService } from './services/admin-billing.service';
+export { adminPlanService } from './services/admin-plan.service';
 export { adminCouponService } from './services/admin-coupon.service';
 export { stripeWebhookService } from './services/stripe-webhook.service';
 export { stripePortalService } from './services/stripe-portal.service';

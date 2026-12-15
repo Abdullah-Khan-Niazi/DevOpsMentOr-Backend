@@ -1,122 +1,122 @@
-import type { BillingCycle, PlanCatalogDto, PlanTierDto } from '../dto/billing.dto';
+import { logger } from '../../../shared/logger';
+import type { BillingCycle, PlanCatalogDto, PlanTierDto, PlanType } from '../dto/billing.dto';
+import type { PlanRepository, PlanRow } from '../repositories/plan.repository';
+import { planRepository } from '../repositories/plan.repository';
 
-/**
- * F9 §08 static plan tier catalog (contract §05 PlanTier interface).
- *
- * Plan metadata never changes at runtime, so the catalog is a frozen
- * constant (no `plans` DB table exists; the contract forbids schema
- * invention). Monthly price is authoritative; the annual price is derived
- * as two months free (10 payments per year).
- */
-const PLAN_TIERS: readonly PlanTierDto[] = Object.freeze([
-  {
-    planType: 'free',
-    displayName: 'Free',
-    monthlyPriceUsd: 0,
-    annualPriceUsd: 0,
+/** How often a running process re-reads the catalog, so a price edited through another instance is picked up. */
+export const PLAN_CACHE_TTL_MS = 30_000;
+
+function num(value: string | number): number {
+  return typeof value === 'number' ? value : Number.parseFloat(value);
+}
+
+function toTier(row: PlanRow): PlanTierDto {
+  return {
+    planType: row.planType,
+    displayName: row.displayName,
+    description: row.description,
+    monthlyPriceUsd: num(row.monthlyPriceUsd),
+    annualPriceUsd: num(row.annualPriceUsd),
+    seatLimit: row.seatLimit,
+    available: row.isActive,
     features: {
-      premiumLabsAccess: false,
-      premiumCoursesAccess: false,
-      labTtlHours: 2,
-      labExtensionAllowed: false,
-      aiMentorAccess: true,
-      certificatesIncluded: false,
-      downloadableResources: false,
-      prioritySupport: false,
+      premiumLabsAccess: row.premiumLabsAccess,
+      premiumCoursesAccess: row.premiumCoursesAccess,
+      labTtlHours: row.labTtlHours,
+      labExtensionAllowed: row.labExtensionAllowed,
+      aiMentorAccess: row.aiMentorAccess,
+      certificatesIncluded: row.certificatesIncluded,
+      downloadableResources: row.downloadableResources,
+      prioritySupport: row.prioritySupport,
     },
-  },
-  {
-    planType: 'premium',
-    displayName: 'DevOps Mentor Premium',
-    monthlyPriceUsd: 19,
-    annualPriceUsd: 190,
-    features: {
-      premiumLabsAccess: true,
-      premiumCoursesAccess: true,
-      labTtlHours: 4,
-      labExtensionAllowed: true,
-      aiMentorAccess: true,
-      certificatesIncluded: true,
-      downloadableResources: true,
-      prioritySupport: false,
-    },
-  },
-  {
-    planType: 'student',
-    displayName: 'Student',
-    monthlyPriceUsd: 9,
-    annualPriceUsd: 90,
-    features: {
-      premiumLabsAccess: true,
-      premiumCoursesAccess: true,
-      labTtlHours: 4,
-      labExtensionAllowed: true,
-      aiMentorAccess: true,
-      certificatesIncluded: true,
-      downloadableResources: true,
-      prioritySupport: false,
-    },
-  },
-  {
-    planType: 'enterprise',
-    displayName: 'Enterprise',
-    monthlyPriceUsd: 99,
-    annualPriceUsd: 990,
-    features: {
-      premiumLabsAccess: true,
-      premiumCoursesAccess: true,
-      labTtlHours: 8,
-      labExtensionAllowed: true,
-      aiMentorAccess: true,
-      certificatesIncluded: true,
-      downloadableResources: true,
-      prioritySupport: true,
-    },
-  },
-]);
+  };
+}
 
 export interface PlanServiceDeps {
-  catalog: readonly PlanTierDto[];
+  repo: Pick<PlanRepository, 'listAll'>;
 }
 
 function defaultDeps(): PlanServiceDeps {
-  return { catalog: PLAN_TIERS };
+  return { repo: planRepository };
 }
 
-/** BIL-01: static plan catalog endpoint. */
+/**
+ * F9 §08 plan catalog (contract §05 PlanTier interface), configured in the `plans` table and edited by
+ * platform admins (see `AdminPlanService`).
+ *
+ * Pricing, entitlement and seat lookups are synchronous and called from many services, so the rows are
+ * held in memory: loaded before the server listens, replaced right after every admin edit and re-read
+ * on a short interval so several processes converge. If a refresh fails the last good catalog stays in
+ * use; if there never was one, lookups fail loudly instead of guessing a price.
+ */
 export class PlanService {
+  private rows = new Map<PlanType, PlanRow>();
+  private order: PlanType[] = [];
+  private timer: NodeJS.Timeout | null = null;
+
   constructor(private readonly deps: PlanServiceDeps = defaultDeps()) {}
 
-  getCatalog(): PlanCatalogDto {
-    return { plans: [...this.deps.catalog], currency: 'USD' };
+  /** Replaces the cached catalog from the database. */
+  async refresh(): Promise<void> {
+    this.load(await this.deps.repo.listAll());
   }
 
-  getTier(planType: PlanTierDto['planType']): PlanTierDto {
-    const tier = this.deps.catalog.find((plan) => plan.planType === planType);
-    if (!tier) {
+  /** Replaces the cached catalog from rows already read (also the seam used by tests). */
+  load(rows: readonly PlanRow[]): void {
+    this.rows = new Map(rows.map((row) => [row.planType, row]));
+    this.order = rows.map((row) => row.planType);
+  }
+
+  /** Loads the catalog (throws if the database cannot be read) and keeps it fresh. */
+  async start(): Promise<void> {
+    await this.refresh();
+    this.timer = setInterval(() => {
+      this.refresh().catch((err: unknown) =>
+        logger.warn({ err }, 'Plan catalog refresh failed; keeping the last one'),
+      );
+    }, PLAN_CACHE_TTL_MS);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** BIL-01: the public catalog. Only active, public tiers, in display order; no Stripe ids. */
+  getCatalog(): PlanCatalogDto {
+    const plans = this.order
+      .map((type) => this.rows.get(type))
+      .filter((row): row is PlanRow => row !== undefined && row.isActive && row.isPublic)
+      .map(toTier);
+    return { plans, currency: 'USD' };
+  }
+
+  /** Any tier, including hidden or switched-off ones: existing subscribers keep theirs. */
+  getTier(planType: PlanType): PlanTierDto {
+    const row = this.rows.get(planType);
+    if (!row) {
       throw new Error(`Unknown plan tier: ${planType}`);
     }
-    return tier;
+    return toTier(row);
   }
 
   /** Resolves the pre-discount price for a plan + billing cycle. */
-  resolvePrice(planType: PlanTierDto['planType'], billingCycle: BillingCycle): number {
+  resolvePrice(planType: PlanType, billingCycle: BillingCycle): number {
     const tier = this.getTier(planType);
     return billingCycle === 'annual' ? tier.annualPriceUsd : tier.monthlyPriceUsd;
   }
 
-  /** Resolves the per-plan seat allowance from the static feature matrix. */
-  getSeatLimit(planType: PlanTierDto['planType']): number {
-    switch (planType) {
-      case 'enterprise':
-        return 100;
-      case 'student':
-        return 50;
-      case 'premium':
-        return 10;
-      default:
-        return 0;
-    }
+  /** Per-plan seat allowance. An unknown tier has no seats. */
+  getSeatLimit(planType: PlanType): number {
+    return this.rows.get(planType)?.seatLimit ?? 0;
+  }
+
+  /** The Stripe price id an admin configured for a tier and cycle, if any (the env variable is the fallback). */
+  getStripePriceId(planType: PlanType, billingCycle: BillingCycle): string | null {
+    const row = this.rows.get(planType);
+    const id = billingCycle === 'annual' ? row?.stripePriceIdAnnual : row?.stripePriceIdMonthly;
+    return id ? id : null;
   }
 }
 

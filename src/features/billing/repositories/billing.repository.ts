@@ -847,6 +847,11 @@ export class BillingRepository {
     await db.update(coupons).set(fields).where(eq(coupons.couponId, couponId));
   }
 
+  /** Deletes a coupon row. Callers must first make sure it was never redeemed. */
+  async deleteCoupon(couponId: number): Promise<void> {
+    await db.delete(coupons).where(eq(coupons.couponId, couponId));
+  }
+
   /**
    * Atomic usage increment (invariant 3, AC-03): the guarded UPDATE prevents
    * over-redemption under concurrent requests.

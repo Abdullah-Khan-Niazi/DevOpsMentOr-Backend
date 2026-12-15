@@ -171,3 +171,41 @@ export const PaymentMethodIdParamSchema = z
 export const OrderIdParamSchema = z.object({ id: z.coerce.number().int().positive() }).strip();
 export const InvoiceIdParamSchema = z.object({ id: z.coerce.number().int().positive() }).strip();
 export const CouponIdParamSchema = z.object({ id: z.coerce.number().int().positive() }).strip();
+
+/** PATCH /billing/admin/plans/:planType */
+export const PlanTypeParamSchema = z.object({ planType: z.enum(['free', 'premium', 'enterprise', 'student']) }).strict();
+
+const money = z.number().min(0).max(100_000).multipleOf(0.01);
+const stripePriceId = z
+  .string()
+  .regex(/^price_[A-Za-z0-9]{6,200}$/, 'Stripe price ids look like price_1AbC...')
+  .nullable();
+
+/**
+ * Editable fields of one plan tier. Strict: an unknown key is rejected (422) rather than ignored, so a
+ * typo cannot silently do nothing and a client cannot try to set `planType`, `planId` or audit columns.
+ */
+export const UpdatePlanSchema = z
+  .object({
+    displayName: z.string().trim().min(2).max(100),
+    description: z.string().trim().max(255).nullable(),
+    monthlyPriceUsd: money,
+    annualPriceUsd: money,
+    seatLimit: z.number().int().min(0).max(100_000),
+    labTtlHours: z.number().int().min(1).max(24),
+    premiumLabsAccess: z.boolean(),
+    premiumCoursesAccess: z.boolean(),
+    labExtensionAllowed: z.boolean(),
+    aiMentorAccess: z.boolean(),
+    certificatesIncluded: z.boolean(),
+    downloadableResources: z.boolean(),
+    prioritySupport: z.boolean(),
+    stripePriceIdMonthly: stripePriceId,
+    stripePriceIdAnnual: stripePriceId,
+    isActive: z.boolean(),
+    isPublic: z.boolean(),
+    sortOrder: z.number().int().min(0).max(1000),
+  })
+  .partial()
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, 'At least one field is required.');

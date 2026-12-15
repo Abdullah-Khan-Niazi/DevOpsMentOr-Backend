@@ -17,12 +17,18 @@ export interface BillingActor {
   userAgent: string | null;
 }
 
-/** Plan tier feature matrix (static config; §05 PlanTier interface). */
+/** Plan tier feature matrix (configured in the `plans` table; §05 PlanTier interface). */
 export interface PlanTierDto {
   planType: PlanType;
   displayName: string;
+  /** Short marketing line shown on the pricing page. */
+  description?: string | null;
   monthlyPriceUsd: number;
   annualPriceUsd: number;
+  /** Org seat allowance (0 for tiers that are not org plans). */
+  seatLimit?: number;
+  /** False when an admin switched the tier off: existing subscribers keep it, new checkouts are refused. */
+  available?: boolean;
   features: {
     premiumLabsAccess: boolean;
     premiumCoursesAccess: boolean;
@@ -33,6 +39,22 @@ export interface PlanTierDto {
     downloadableResources: boolean;
     prioritySupport: boolean;
   };
+}
+
+/** Admin view of one plan row (never served to the public catalog: it carries the Stripe price ids). */
+export interface AdminPlanDto extends PlanTierDto {
+  planId: number;
+  description: string | null;
+  seatLimit: number;
+  isActive: boolean;
+  isPublic: boolean;
+  sortOrder: number;
+  stripePriceIdMonthly: string | null;
+  stripePriceIdAnnual: string | null;
+  /** Subscriptions currently active on this tier (changing the price does not touch them). */
+  activeSubscriptions: number;
+  updatedBy: number | null;
+  updatedAt: string;
 }
 
 /** BIL-01 catalog item. */

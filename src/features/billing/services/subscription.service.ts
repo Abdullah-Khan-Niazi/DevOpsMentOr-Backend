@@ -1,4 +1,4 @@
-import { ConflictError, ForbiddenError, PaymentRequiredError } from '../../../shared/errors';
+import { BadRequestError, ConflictError, ForbiddenError, PaymentRequiredError } from '../../../shared/errors';
 import { notificationService } from '../../notifications';
 import type { StripeAdapter } from '../adapters/stripe.adapter';
 import { isCardDeclined, runStripeCall, stripeAdapter } from '../adapters/stripe.adapter';
@@ -161,6 +161,9 @@ export class SubscriptionService {
     }
 
     const tier = this.deps.plan.getTier(input.planType);
+    if (tier.available === false) {
+      throw new BadRequestError('This plan is not available right now.');
+    }
     const totalAmount =
       input.billingCycle === 'annual' ? tier.annualPriceUsd : tier.monthlyPriceUsd;
     const discount =

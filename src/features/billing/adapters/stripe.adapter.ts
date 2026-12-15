@@ -3,6 +3,7 @@ import { env } from '../../../app/config';
 import { logger } from '../../../shared/logger';
 import { BadRequestError } from '../../../shared/errors';
 import type { BillingCycle, PlanType } from '../dto/billing.dto';
+import { planService } from '../services/plan.service';
 
 /**
  * F9 §08 abstract adapter wrapping the Stripe SDK. Every external Stripe
@@ -59,7 +60,8 @@ export class StripeAdapter {
           : billingCycle === 'monthly'
             ? 'STRIPE_PRICE_ID_STUDENT_MONTHLY'
             : 'STRIPE_PRICE_ID_STUDENT_ANNUAL';
-    const priceId = env[key];
+    // A price id an admin set on the plan wins; the env variables remain the fallback for existing setups.
+    const priceId = planService.getStripePriceId(planType, billingCycle) ?? env[key];
     if (!priceId) {
       throw new BadRequestError('Payment processing is not configured for this plan yet.');
     }
