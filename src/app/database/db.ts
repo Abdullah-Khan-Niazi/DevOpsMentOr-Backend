@@ -18,7 +18,10 @@ const sslMode = dbUrl.searchParams.get('ssl-mode');
 const useSsl = sslMode !== null && sslMode.toUpperCase() !== 'DISABLED';
 dbUrl.searchParams.delete('ssl-mode');
 
-const poolConfig: mysql.PoolOptions = { uri: dbUrl.toString() };
+// All TIMESTAMP columns are read by drizzle as UTC, so every session must run in UTC. Without
+// this a MySQL server on a non-UTC host clock (NOW()/defaultNow() in local time) makes every
+// stored time read back shifted by the host's UTC offset (e.g. +5h on a Pakistan-time host).
+const poolConfig: mysql.PoolOptions = { uri: dbUrl.toString(), timezone: 'Z' };
 if (useSsl) {
   const rawCa = env.DB_SSL_CA;
   const ca =
@@ -38,18 +41,25 @@ if (useSsl) {
   poolConfig.ssl = { rejectUnauthorized: true, ca };
 }
 
-export const pool =
-  globalForDb.pool ?? mysql.createPool(poolConfig);
+export const pool = globalForDb.pool ?? mysql.createPool(poolConfig);
 
 if (env.NODE_ENV !== 'production') {
   globalForDb.pool = pool;
 }
 
+(
+  pool as unknown as {
+    pool: { on: (event: 'connection', cb: (c: { query: (sql: string) => void }) => void) => void };
+  }
+).pool.on('connection', (connection) => {
+  connection.query("SET time_zone = '+00:00'");
+});
+
 // Times every query (pool + transaction connections) for the observability
 // dashboard; recording is a no-op until the server starts the flusher.
 instrumentMysqlPool(pool, () => (isObservabilityActive() ? dbMetrics : null));
 
-export const db = drizzle(pool, { schema,mode:'default' });
+export const db = drizzle(pool, { schema, mode: 'default' });
 
 export async function connectDatabase(): Promise<void> {
   const client = await pool.getConnection();
