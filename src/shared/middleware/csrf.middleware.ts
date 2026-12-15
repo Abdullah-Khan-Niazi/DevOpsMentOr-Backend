@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { env } from '../../app/config/env';
 import { ERROR_CODES, ForbiddenError } from '../errors';
+import { logger } from '../logger';
 import { AUTH_COOKIES, readCookie } from '../utils/auth-cookies';
 
 const CSRF_HEADER = 'x-csrf-token';
@@ -42,7 +43,10 @@ function timingSafeMatch(a: string, b: string): boolean {
  * 2. the `X-CSRF-Token` header equals the `dm_csrf` cookie (double submit).
  */
 export function requireCsrf(req: Request, _res: Response, next: NextFunction): void {
-  if (!isAllowedOrigin(resolveRequestOrigin(req))) {
+  const origin = resolveRequestOrigin(req);
+  if (!isAllowedOrigin(origin)) {
+    // Names the failing check only (never a token or cookie value) so a misconfigured deployment is diagnosable.
+    logger.warn({ reason: 'origin_not_allowed', origin: origin ?? null }, 'CSRF check rejected a request');
     next(new ForbiddenError('Request origin not allowed.', [{ code: ERROR_CODES.CSRF_REJECTED }]));
     return;
   }
@@ -52,6 +56,13 @@ export function requireCsrf(req: Request, _res: Response, next: NextFunction): v
   const cookieToken = readCookie(req, AUTH_COOKIES.csrf);
 
   if (!headerToken || !cookieToken || !timingSafeMatch(headerToken, cookieToken)) {
+    logger.warn(
+      {
+        reason: !cookieToken ? 'cookie_missing' : !headerToken ? 'header_missing' : 'token_mismatch',
+        origin: origin ?? null,
+      },
+      'CSRF check rejected a request',
+    );
     next(new ForbiddenError('CSRF token missing or invalid.', [{ code: ERROR_CODES.CSRF_REJECTED }]));
     return;
   }
