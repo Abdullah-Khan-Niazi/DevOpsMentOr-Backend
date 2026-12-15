@@ -31,11 +31,51 @@ describe('LabCheckService.evaluate (contracts 2.1)', () => {
     expect(orchestration.executeCommand).toHaveBeenCalledWith(1, 'test -d /srv', { timeoutMs: 15000 });
   });
 
-  it('output: needs exit 0 and a matching trimmed stdout', async () => {
+  it('output: judges the trimmed stdout regardless of the exit code', async () => {
     const check: LabStepCheck = { type: 'output', command: 'cat /x', expect: { mode: 'exact', value: 'ok' }, timeoutMs: 15000 };
-    const { service } = makeService([{ stdout: ' ok\n' }, { stdout: 'ok', exitCode: 2 }]);
+    const { service } = makeService([{ stdout: ' ok\n' }, { stdout: 'ok', exitCode: 2 }, { stdout: 'nope', exitCode: 0 }]);
+    await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: true });
     await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: true });
     await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: false });
+  });
+
+  it('output: a deliberately failing script (traceback, exit 1) passes on its expected text', async () => {
+    const check: LabStepCheck = { type: 'output', command: 'python3 x.py 2>&1', expect: { mode: 'contains', value: 'TypeError' }, timeoutMs: 15000 };
+    const { service } = makeService([
+      { exitCode: 1, stdout: "Traceback (most recent call last):\nTypeError: can only concatenate str\n" },
+      { exitCode: 2, stdout: "python3: can't open file 'x.py': [Errno 2] No such file or directory\n" },
+    ]);
+    await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: true, reason: 'passed', exitCode: 1 });
+    await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: false, reason: 'not_passed' });
+  });
+
+  it('output: stderr is not judged, so an error echo cannot satisfy a contains expectation', async () => {
+    const check: LabStepCheck = { type: 'output', command: 'kubectl get deployment web -o name', expect: { mode: 'contains', value: 'web' }, timeoutMs: 15000 };
+    const { service } = makeService([{ exitCode: 1, stdout: '', stderr: 'Error from server (NotFound): deployments.apps "web" not found' }]);
+    await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: false });
+  });
+
+  it('output: a command that could not run (126/127, no output) or timed out never passes', async () => {
+    const regexEmpty: LabStepCheck = { type: 'output', command: 'nothere', expect: { mode: 'regex', value: '^$' }, timeoutMs: 15000 };
+    const contains: LabStepCheck = { type: 'output', command: 'nothere 2>&1', expect: { mode: 'contains', value: 'not found' }, timeoutMs: 15000 };
+    const { service } = makeService([
+      { exitCode: 127, stdout: '', stderr: 'sh: nothere: not found' },
+      { exitCode: 126, stdout: '' },
+      { exitCode: 127, stdout: 'sh: nothere: not found' },
+      { exitCode: 124, stdout: 'not found', timedOut: true },
+    ]);
+    await expect(service.evaluate(1, regexEmpty)).resolves.toMatchObject({ passed: false });
+    await expect(service.evaluate(1, regexEmpty)).resolves.toMatchObject({ passed: false });
+    await expect(service.evaluate(1, contains)).resolves.toMatchObject({ passed: true });
+    await expect(service.evaluate(1, contains)).resolves.toMatchObject({ passed: false, reason: 'timeout' });
+  });
+
+  it('output numeric: empty output is not zero, even on exit 0', async () => {
+    const zero: LabStepCheck = { type: 'output', command: 'kubectl get ds x', expect: { mode: 'numeric', value: 0, op: 'eq' }, timeoutMs: 15000 };
+    const { service } = makeService([{ exitCode: 1, stdout: '' }, { exitCode: 0, stdout: '' }, { exitCode: 0, stdout: '0\n' }]);
+    await expect(service.evaluate(1, zero)).resolves.toMatchObject({ passed: false });
+    await expect(service.evaluate(1, zero)).resolves.toMatchObject({ passed: false });
+    await expect(service.evaluate(1, zero)).resolves.toMatchObject({ passed: true });
   });
 
   it('output regex and numeric matchers; an invalid regex never passes', async () => {
@@ -80,11 +120,11 @@ describe('LabCheckService.evaluate (contracts 2.1)', () => {
     await expect(service.evaluate(1, file)).resolves.toMatchObject({ passed: false, reason: 'timeout' });
   });
 
-  it('output contains matcher and the exit-code requirement of output checks', async () => {
+  it('output contains matcher ignores the exit code', async () => {
     const check: LabStepCheck = { type: 'output', command: 'cat /x', expect: { mode: 'contains', value: 'nginx' }, timeoutMs: 15000 };
     const { service } = makeService([{ stdout: 'running nginx\n' }, { stdout: 'running nginx', exitCode: 1 }, { stdout: 'apache' }]);
     await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: true, reason: 'passed' });
-    await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: false, reason: 'not_passed' });
+    await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: true, reason: 'passed' });
     await expect(service.evaluate(1, check)).resolves.toMatchObject({ passed: false, reason: 'not_passed' });
   });
 
@@ -126,7 +166,7 @@ describe('LabCheckService.runSetup / readHistoryCount', () => {
       errors: [{ code: 'LAB_ENV_UNREACHABLE' }],
     });
     expect(orchestration.executeCommand).toHaveBeenCalledTimes(2);
-    expect(orchestration.executeCommand.mock.calls[0][2]).toEqual({ timeoutMs: 30000 });
+    expect(orchestration.executeCommand.mock.calls[0][2]).toEqual({ timeoutMs: 150000 });
   });
 
   it('parses the history count, treating unparseable output as 0', async () => {
@@ -153,8 +193,8 @@ describe('LabCheckService.runSetup / readHistoryCount', () => {
   it('fails 503 LAB_ENV_UNREACHABLE when the setup budget is exhausted before the next command', async () => {
     const nowSpy = vi.spyOn(Date, 'now');
     try {
-      // Start at 0, then the first command sees 0 elapsed, the second sees 60 s elapsed.
-      nowSpy.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(60_000);
+      // Start at 0, then the first command sees 0 elapsed, the second sees 180 s elapsed.
+      nowSpy.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(180_000);
       const { service, orchestration } = makeService([{ exitCode: 0 }]);
       await expect(service.runSetup(1, ['a', 'b'])).rejects.toMatchObject({
         statusCode: 503,
@@ -169,16 +209,16 @@ describe('LabCheckService.runSetup / readHistoryCount', () => {
   it('caps each setup command at the remaining total budget', async () => {
     const nowSpy = vi.spyOn(Date, 'now');
     try {
-      // Command 1 starts at 0 s (30 s ceiling), command 2 starts at 45 s (15 s left), command 3 at 60 s (none left).
+      // Command 1 starts at 0 s (150 s ceiling), command 2 starts at 165 s (15 s left), command 3 at 180 s (none left).
       nowSpy
         .mockReturnValueOnce(0)
         .mockReturnValueOnce(0)
-        .mockReturnValueOnce(45_000)
-        .mockReturnValue(60_000);
+        .mockReturnValueOnce(165_000)
+        .mockReturnValue(180_000);
       const { service, orchestration } = makeService([{ exitCode: 0 }, { exitCode: 0 }]);
       await expect(service.runSetup(1, ['a', 'b', 'c'])).rejects.toMatchObject({ statusCode: 503 });
       expect(orchestration.executeCommand).toHaveBeenCalledTimes(2);
-      expect(orchestration.executeCommand.mock.calls[0][2]).toEqual({ timeoutMs: 30000 });
+      expect(orchestration.executeCommand.mock.calls[0][2]).toEqual({ timeoutMs: 150000 });
       expect(orchestration.executeCommand.mock.calls[1][2]).toEqual({ timeoutMs: 15000 });
     } finally {
       nowSpy.mockRestore();

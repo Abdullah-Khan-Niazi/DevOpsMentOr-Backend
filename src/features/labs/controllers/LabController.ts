@@ -4,6 +4,7 @@ import { HTTP_STATUS, PERMISSIONS } from '../../../shared/constants';
 import type { VpnRegion } from '../dto/labs.dto';
 import { containerOrchestrationAdapter } from '../adapters/container-orchestration.adapter';
 import { labService } from '../services/LabService';
+import { serviceReadinessService } from '../services/ServiceReadinessService';
 import { vpnService } from '../services/VpnService';
 
 function userId(req: Request): number {
@@ -66,6 +67,16 @@ export class LabController {
   async extendInstance(req: Request, res: Response): Promise<Response> {
     const result = await labService.extendInstance(userId(req), Number(req.params.instanceId));
     return sendSuccess(res, result, 'Lab instance extended successfully.');
+  }
+
+  /** Whether a web service port of the learner's running instance is accepting connections. */
+  async serviceReady(req: Request, res: Response): Promise<Response> {
+    const result = await serviceReadinessService.isServiceReady(
+      userId(req),
+      Number(req.params.instanceId),
+      Number(req.params.port),
+    );
+    return sendSuccess(res, result, 'Service readiness retrieved successfully.');
   }
 }
 

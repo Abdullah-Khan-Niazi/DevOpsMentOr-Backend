@@ -1,4 +1,5 @@
 import { and, asc, count, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
+import { effectiveWebPorts } from '../../content/services/lab-image-ports';
 import { db } from '../../../app/database';
 import {
   activityLogs,
@@ -415,7 +416,7 @@ export class LabsRepository {
       reference: row.reference,
       toolchain: row.toolchain,
       shellUser: row.shellUser,
-      exposedPorts: row.exposedPorts ?? [],
+      exposedPorts: effectiveWebPorts(row.toolchain, row.exposedPorts),
       requiresSysbox: row.requiresSysbox,
       defaultCpu: row.defaultCpu,
       defaultRamMb: row.defaultRamMb,
@@ -543,6 +544,28 @@ export class LabsRepository {
         ),
       )
       .orderBy(asc(pwnboxInstances.expiresAt));
+    return rows
+      .map((row) => this.toInstanceRow(row))
+      .filter((row): row is InstanceRow => row !== null);
+  }
+
+  /**
+   * Instances still `pending` (provisioning never finished). With `olderThan` only rows started
+   * before it are returned (periodic sweep); without it every pending row (startup reconcile,
+   * where nothing can be provisioning in the fresh process).
+   */
+  async listPendingInstances(olderThan?: Date): Promise<InstanceRow[]> {
+    const rows = await db
+      .select(this.instanceSelect())
+      .from(pwnboxInstances)
+      .leftJoin(activityLogs, labEventJoin())
+      .where(
+        and(
+          eq(pwnboxInstances.status, 'pending'),
+          olderThan ? lt(pwnboxInstances.startedAt, olderThan) : undefined,
+        ),
+      )
+      .orderBy(asc(pwnboxInstances.startedAt));
     return rows
       .map((row) => this.toInstanceRow(row))
       .filter((row): row is InstanceRow => row !== null);
@@ -1043,6 +1066,15 @@ export class LabsRepository {
       return null;
     }
     return { ...row, details: parseActivityDetails(row.details) };
+  }
+
+  /** Deletes the given activity rows of one user (progress reset); returns how many were removed. */
+  async deleteActivityByIds(userId: number, logIds: number[], tx: DbOrTx = db): Promise<number> {
+    if (logIds.length === 0) {
+      return 0;
+    }
+    await tx.delete(activityLogs).where(and(eq(activityLogs.userId, userId), inArray(activityLogs.logId, logIds)));
+    return logIds.length;
   }
 
   /** Appends one activity event; pass `tx` to write it inside the caller's transaction. */

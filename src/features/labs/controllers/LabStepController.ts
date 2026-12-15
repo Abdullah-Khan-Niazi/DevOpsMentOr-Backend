@@ -15,6 +15,14 @@ export class LabStepController {
     return sendSuccess(res, { state }, 'Lab steps retrieved successfully.');
   }
 
+  async reset(req: Request, res: Response): Promise<Response> {
+    const result = await labStepService.resetProgress(userId(req), Number(req.params.labId), {
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers['user-agent'] ?? null,
+    });
+    return sendSuccess(res, result, 'Lab progress reset.');
+  }
+
   async stage(req: Request, res: Response): Promise<Response> {
     const stage = await labStepService.stage(
       userId(req),

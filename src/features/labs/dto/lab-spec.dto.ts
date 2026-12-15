@@ -81,11 +81,18 @@ export interface LabStep {
   points: number;
   /** Points deducted per hint reveal of this step (0..1000, default 5). */
   hintCost: number;
+  /** What the learner works in on this step; absent = `terminal`. */
+  surface?: LabStepSurface;
+  /** Web service port of a `gui`/`both` step; absent = the lab-level `surface.servicePort`. */
+  servicePort?: number;
   /** Question steps: deducted per wrong answer (0..1000, default 2). Task steps: 0. */
   wrongPenalty: number;
   /** Question steps: deducted for an answer without a shell command since stage (0..1000, default 5). Task steps: 0. */
   guessPenalty: number;
 }
+
+/** Per-step view of the environment: the terminal tab, the web UI tab, or both. */
+export type LabStepSurface = 'terminal' | 'gui' | 'both';
 
 /** A step of the derived flat list: the step plus the id of the task that owns it. */
 export interface LabStepFlat extends LabStep {
@@ -102,6 +109,13 @@ export interface LabTask {
   steps: LabStep[];
 }
 
+/** Which view of the environment opens first (absent in a stored spec = terminal first). */
+export interface LabSurface {
+  primary: 'terminal' | 'service';
+  /** Required when `primary` is `service`; a port the lab image exposes. */
+  servicePort?: number;
+}
+
 /** The spec exactly as stored in `pro_labs.flag_values`. */
 export interface LabSpecV3 {
   version: 3;
@@ -110,6 +124,8 @@ export interface LabSpecV3 {
   scenario: { intro: string; setup: string[]; verifyBrokenFirst: boolean };
   /** Awarded once per lab when every step passed (0..10000, default 50), scaled by the multiplier. */
   completionBonus: number;
+  /** Optional environment view; see `LabSurface`. */
+  surface?: LabSurface;
   /** 1..20 tasks, at most 100 steps in total, step ids unique across the lab. */
   tasks: LabTask[];
 }

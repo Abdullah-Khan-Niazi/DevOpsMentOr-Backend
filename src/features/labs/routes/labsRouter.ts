@@ -23,6 +23,7 @@ import {
   emptyBodySchema,
   hintRevealParamSchema,
   instanceIdParamSchema,
+  instanceServiceParamSchema,
   labIdParamSchema,
   provisionLabSchema,
   sherlockSubmitSchema,
@@ -77,6 +78,14 @@ protectedRoutes.get(
   asyncHandler((req, res) => labController.getActiveInstance(req, res)),
 );
 
+protectedRoutes.get(
+  '/labs/instances/:instanceId/services/:port/ready',
+  authorizePermissions(PERMISSIONS.LABS_INSTANCE_READ),
+  rateLimit({ windowSeconds: 60, max: 60, scope: 'lab-service-ready', keyBy: 'user' }),
+  validateRequest(instanceServiceParamSchema, 'params'),
+  asyncHandler((req, res) => labController.serviceReady(req, res)),
+);
+
 protectedRoutes.patch(
   '/labs/instances/:instanceId/stop',
   authorizePermissions(PERMISSIONS.LABS_INSTANCE_DELETE),
@@ -103,6 +112,15 @@ protectedRoutes.get(
   authorizePermissions(PERMISSIONS.LABS_INSTANCE_READ),
   validateRequest(labIdParamSchema, 'params'),
   asyncHandler((req, res) => labStepController.getState(req, res)),
+);
+
+protectedRoutes.post(
+  '/labs/:labId/reset',
+  authorizePermissions(PERMISSIONS.LABS_INSTANCE_CREATE),
+  rateLimit({ windowSeconds: 60, max: 10, scope: 'lab-reset', keyBy: 'user', failClosed: true }),
+  validateRequest(labIdParamSchema, 'params'),
+  validateRequest(emptyBodySchema, 'body'),
+  asyncHandler((req, res) => labStepController.reset(req, res)),
 );
 
 protectedRoutes.post(

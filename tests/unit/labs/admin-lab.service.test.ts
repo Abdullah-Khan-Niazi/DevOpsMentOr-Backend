@@ -131,6 +131,7 @@ function make(deps: Partial<Record<keyof AdminLabServiceDeps, unknown>> = {}) {
     findAnyActiveInstanceForUser: vi.fn(async () => null),
     findImageById: vi.fn(async () => ({ imageId: 5, name: 'base', isActive: true })),
     findWalkthroughMd: vi.fn(async () => null),
+    getPointsMultiplier: vi.fn(async () => 1.5),
     updateInstanceStatus: vi.fn(async () => undefined),
     ...(deps.repo as object | undefined),
   };
@@ -175,6 +176,8 @@ describe('AdminLabService labs', () => {
     expect(fake.s.executes).toBe(1);
     expect(fake.s.writes.find((w) => w.table === 'labs')).toBeDefined();
     expect(created.labName).toBe('Linux Basics');
+    expect(created.scoring.pointsMultiplier).toBe(1.5);
+    expect(created.scoring.completionBonusScaled).toBe(created.scoring.completionBonusBase === null ? null : Math.round(created.scoring.completionBonusBase * 1.5));
     expect(auditLogService.record).toHaveBeenCalledWith(expect.objectContaining({ action: expect.any(String), targetType: 'lab' }));
   });
 

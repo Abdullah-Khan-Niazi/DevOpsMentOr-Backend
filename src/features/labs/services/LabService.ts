@@ -24,7 +24,7 @@ import { entitlementService } from './EntitlementService';
 import type { VpnService } from './VpnService';
 import { vpnService } from './VpnService';
 import type { LabCheckService } from './LabCheckService';
-import { labCheckService, scalePoints } from './LabCheckService';
+import { labCheckService, labCompletionBonus, scalePoints } from './LabCheckService';
 import type { InstanceRow, LabImageRow, LabsRepository, LabRow, SherlockRow } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
 import { contentResourceService } from '../../content';
@@ -185,9 +185,8 @@ export class LabService {
       kind: step.kind,
       points: scalePoints(step.points, multiplier),
     }));
-    const pointsAvailable = spec
-      ? steps.reduce((sum, step) => sum + step.points, 0) + scalePoints(spec.completionBonus, multiplier)
-      : 0;
+    const completionBonus = spec ? labCompletionBonus(spec, multiplier) : 0;
+    const pointsAvailable = spec ? steps.reduce((sum, step) => sum + step.points, 0) + completionBonus : 0;
 
     const resources = await this.deps.resources.resolveLabResources(labId);
     return {
@@ -198,6 +197,7 @@ export class LabService {
       scenarioIntro: spec?.scenario.intro ?? '',
       stepCount: steps.length,
       pointsAvailable,
+      completionBonus,
       tasks: (spec?.tasks ?? []).map((task) => ({
         id: task.id,
         title: task.title,

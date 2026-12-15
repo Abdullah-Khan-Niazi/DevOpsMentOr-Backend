@@ -56,14 +56,14 @@ const s3 = {
   points: 10, hintCost: 3, wrongPenalty: 2, guessPenalty: 5,
 };
 
-interface ActivityRow { activityId: number; activityType: string; details: Record<string, unknown>; createdAt: Date }
+interface ActivityRow { userId: number; activityId: number; activityType: string; details: Record<string, unknown>; createdAt: Date }
 
 function harness(opts: { steps?: unknown[]; multiplier?: number; completionBonus?: number; lab?: unknown; flagValues?: unknown } = {}) {
   const rows: ActivityRow[] = [];
   let nextId = 1;
-  const add = (activityType: string, details: Record<string, unknown>): number => {
+  const add = (activityType: string, details: Record<string, unknown>, userId = USER): number => {
     const activityId = nextId++;
-    rows.push({ activityId, activityType, details, createdAt: new Date() });
+    rows.push({ userId, activityId, activityType, details, createdAt: new Date() });
     return activityId;
   };
   const flagValues = 'flagValues' in opts ? opts.flagValues : specWith(opts.steps ?? [s1, s2, s3], opts.completionBonus ?? 50);
@@ -74,8 +74,15 @@ function harness(opts: { steps?: unknown[]; multiplier?: number; completionBonus
     findInstanceForUser: vi.fn(async () => ({ instanceId: INSTANCE, userId: USER, labId: LAB, labType: 'pro_lab', status: 'running', expiresAt: new Date('2030-01-01') })),
     findAnyActiveInstanceForUser: vi.fn(async () => ({ instanceId: INSTANCE, userId: USER, labId: LAB, status: 'running', expiresAt: new Date('2030-01-01') })),
     findLabStartTime: vi.fn(async () => new Date(Date.now() - 120_000)),
-    listLabActivity: vi.fn(async (_u: number, labId: number, types: string[]) =>
-      rows.filter((r) => types.includes(r.activityType) && r.details.labId === labId)),
+    listLabActivity: vi.fn(async (u: number, labId: number, types: string[]) =>
+      rows.filter((r) => r.userId === u && types.includes(r.activityType) && r.details.labId === labId)),
+    findActiveInstanceForUser: vi.fn(async () => null as unknown),
+    deleteActivityByIds: vi.fn(async (u: number, ids: number[]) => {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].userId === u && ids.includes(rows[i].activityId)) rows.splice(i, 1);
+      }
+      return ids.length;
+    }),
     findLatestStageRecord: vi.fn(async (_u: number, instanceId: number, stepId: string) =>
       [...rows].reverse().find((r) => r.activityType === 'LAB_STEP_STAGED' && r.details.instanceId === instanceId && r.details.stepId === stepId) ?? null),
     insertActivity: vi.fn(async (input: { activityType: string; details: Record<string, unknown> }) => add(input.activityType, input.details)),
@@ -102,13 +109,14 @@ function harness(opts: { steps?: unknown[]; multiplier?: number; completionBonus
       readHistoryCount: vi.fn(async () => 10),
     },
     award,
+    audit: { record: vi.fn(async () => undefined) },
     activity: { recordEvent: vi.fn(async (_u: number, type: string, details: Record<string, unknown>) => { add(type, details); }) },
     progress: { completeLabItems: vi.fn(async () => [201]), afterCommit: vi.fn(async () => undefined) },
     gamification: { afterLearningEvent: vi.fn(async () => undefined) },
     redis: { set: vi.fn(async () => 'OK'), eval: vi.fn(async () => 1) },
   };
   const service = new LabStepService(deps as unknown as LabStepServiceDeps);
-  const mark = (activityType: string, details: Record<string, unknown> = {}) => add(activityType, { labId: LAB, ...details });
+  const mark = (activityType: string, details: Record<string, unknown> = {}, userId = USER) => add(activityType, { labId: LAB, ...details }, userId);
   const passStep = (stepId: string) => mark('LAB_STEP_PASSED', { stepId });
   const stage = (stepId: string, historyCount = 10) => mark('LAB_STEP_STAGED', { stepId, instanceId: INSTANCE, historyCount });
   return { service, deps, rows, mark, passStep, stage, award };
@@ -121,6 +129,26 @@ beforeEach(() => {
 });
 
 describe('LabStepService.getState', () => {
+  it('reports a terminal-first surface by default and the service port when the spec sets one', async () => {
+    const h = harness();
+    expect((await h.service.getState(USER, LAB)).surface).toEqual({ primary: 'terminal', servicePort: null });
+    const spec = { ...specWith([s1, s2, s3]), surface: { primary: 'service', servicePort: 8080 } };
+    const h2 = harness({ flagValues: spec });
+    expect((await h2.service.getState(USER, LAB)).surface).toEqual({ primary: 'service', servicePort: 8080 });
+  });
+
+  it('exposes each step surface: terminal by default, gui/both with the step or lab port', async () => {
+    const gui = task('g1', { surface: 'gui', servicePort: 9090 });
+    const both = task('g2', { surface: 'both' });
+    const spec = { ...specWith([s1, gui, both]), surface: { primary: 'service', servicePort: 8080 } };
+    const state = await harness({ flagValues: spec }).service.getState(USER, LAB);
+    expect(state.steps.map((step) => [step.surface, step.servicePort])).toEqual([
+      ['terminal', null],
+      ['gui', 9090],
+      ['both', 8080],
+    ]);
+  });
+
   it('derives locked, current and passed and hides the instructions of locked steps', async () => {
     const h = harness();
     h.passStep('s1');
@@ -464,6 +492,155 @@ describe('LabStepService completion', () => {
     expect(result).toMatchObject({ labCompleted: false, completion: null });
     expect(h.deps.progress.completeLabItems).not.toHaveBeenCalled();
     expect(h.deps.repo.updateInstanceExpiry).not.toHaveBeenCalled();
+  });
+});
+
+describe('LabStepService.resetProgress', () => {
+  /** An award mock that honours the once-only key, like the real ledger. */
+  function keyedAward(h: ReturnType<typeof harness>) {
+    const seen = new Set<string>();
+    h.award.apply.mockImplementation((async (_tx: unknown, input: { key: string; points: number }) => {
+      if (seen.has(input.key) || input.points === 0) return { applied: false, historyId: null, pointsChange: 0, balance: 0 };
+      seen.add(input.key);
+      return { applied: true, historyId: seen.size, pointsChange: input.points, balance: 0 };
+    }) as never);
+  }
+
+  it('409s LAB_ENVIRONMENT_ACTIVE while the learner has an instance of the lab and deletes nothing', async () => {
+    const h = harness();
+    h.passStep('s1');
+    h.deps.repo.findActiveInstanceForUser.mockResolvedValue({ instanceId: INSTANCE, status: 'pending' });
+    await expect(h.service.resetProgress(USER, LAB)).rejects.toMatchObject({
+      statusCode: 409,
+      errors: [{ code: 'LAB_ENVIRONMENT_ACTIVE' }],
+    });
+    expect(h.deps.repo.deleteActivityByIds).not.toHaveBeenCalled();
+    expect(h.rows.filter((r) => r.activityType === 'LAB_STEP_PASSED')).toHaveLength(1);
+  });
+
+  it('clears passed, failed, hint, stage and completion rows and returns the fresh step 1 snapshot', async () => {
+    const h = harness({ steps: [s1, s2] });
+    h.deps.repo.findAnyActiveInstanceForUser.mockResolvedValue(null as never);
+    h.stage('s1');
+    h.mark('LAB_HINT_REVEALED', { stepId: 's1', hintId: 'h1' });
+    h.mark('LAB_STEP_FAILED', { stepId: 's1' });
+    h.passStep('s1');
+    h.passStep('s2');
+    h.mark('LAB_COMPLETED');
+    h.rows.push({ userId: USER, activityId: 900, activityType: 'LAB_STARTED', details: { labId: LAB, instanceId: 1 }, createdAt: new Date() });
+    const result = await h.service.resetProgress(USER, LAB, { ipAddress: '1.2.3.4', userAgent: 'ua' });
+    expect(result.reset.removed).toEqual({ stepsPassed: 2, attempts: 1, hintsRevealed: 1, stages: 1, completions: 1 });
+    expect(result.reset).toMatchObject({ labId: LAB, wasCompleted: true });
+    expect(h.rows.map((r) => r.activityType)).toEqual(['LAB_STARTED']);
+    expect(result.state.completedAt).toBeNull();
+    expect(result.state.currentStepId).toBe('s1');
+    expect(result.state.steps.map((step) => step.status)).toEqual(['current', 'locked']);
+    expect(result.state.environmentStale).toBe(false);
+    expect(h.deps.audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ adminUserId: USER, action: 'reset_lab_progress', targetType: 'lab', targetId: LAB, ipAddress: '1.2.3.4', userAgent: 'ua' }),
+    );
+  });
+
+  it('flags xpAlreadyAwarded from the ledger and never touches the ledger itself', async () => {
+    const h = harness({ steps: [s1] });
+    ledger.rows = [{ description: `[k:${awardKeys.labDone(LAB)}] Lab completed`, pointsChange: 50 }];
+    h.passStep('s1');
+    h.mark('LAB_COMPLETED');
+    const result = await h.service.resetProgress(USER, LAB);
+    expect(result.reset).toMatchObject({ wasCompleted: true, xpAlreadyAwarded: true });
+    expect(h.award.apply).not.toHaveBeenCalled();
+
+    const fresh = harness({ steps: [s1] });
+    ledger.rows = [];
+    expect((await fresh.service.resetProgress(USER, LAB)).reset).toMatchObject({ wasCompleted: false, xpAlreadyAwarded: false });
+  });
+
+  it('does not pay step XP or the completion bonus again when the lab is re-completed after a reset', async () => {
+    const h = harness({ steps: [s1], completionBonus: 50 });
+    keyedAward(h);
+    const first = await h.service.check(USER, INSTANCE, 's1');
+    expect(first.xp.delta).toBe(25 + 50);
+    expect(first.completion).toMatchObject({ completionBonus: 50, bonusAwarded: 50 });
+
+    await h.service.resetProgress(USER, LAB);
+    expect(h.rows.filter((r) => r.activityType === 'LAB_COMPLETED')).toHaveLength(0);
+
+    const again = await h.service.check(USER, INSTANCE, 's1');
+    expect(again.passed).toBe(true);
+    expect(again.pointsAwarded).toBe(0);
+    expect(again.xp.delta).toBe(0);
+    expect(again.labCompleted).toBe(true);
+    expect(again.completion).toMatchObject({ completionBonus: 50, bonusAwarded: 0 });
+    expect(h.rows.filter((r) => r.activityType === 'LAB_COMPLETED')).toHaveLength(1);
+    const keys = h.award.apply.mock.calls.map((call) => (call[1] as { key: string }).key);
+    expect(keys.filter((key) => key === awardKeys.labDone(LAB))).toHaveLength(2);
+  });
+
+  it('leaves other learners and other labs untouched', async () => {
+    const h = harness({ steps: [s1, s2] });
+    h.deps.repo.findAnyActiveInstanceForUser.mockResolvedValue(null as never);
+    h.passStep('s1');
+    h.mark('LAB_STEP_PASSED', { stepId: 's1' }, 99);
+    h.mark('LAB_COMPLETED', {}, 99);
+    h.rows.push({ userId: USER, activityId: 901, activityType: 'LAB_STEP_PASSED', details: { labId: 2, stepId: 's1' }, createdAt: new Date() });
+    await h.service.resetProgress(USER, LAB);
+    expect(h.rows.filter((r) => r.userId === 99)).toHaveLength(2);
+    expect(h.rows.filter((r) => r.userId === USER).map((r) => r.activityId)).toEqual([901]);
+    expect(h.deps.repo.deleteActivityByIds).toHaveBeenCalledWith(USER, expect.any(Array), expect.anything());
+  });
+
+  it('applies the lab entitlement check: a lab the learner cannot access is not reset', async () => {
+    const h = harness();
+    h.passStep('s1');
+    h.deps.entitlement.assertLabAccess.mockRejectedValue(Object.assign(new Error('forbidden'), { statusCode: 403 }));
+    await expect(h.service.resetProgress(USER, LAB)).rejects.toMatchObject({ statusCode: 403 });
+    expect(h.deps.repo.deleteActivityByIds).not.toHaveBeenCalled();
+    h.deps.entitlement.assertLabAccess.mockResolvedValue(undefined);
+    h.deps.repo.findLabById.mockResolvedValue(null);
+    await expect(h.service.resetProgress(USER, LAB)).rejects.toMatchObject({ statusCode: 404 });
+  });
+});
+
+describe('LabStepService environmentStale', () => {
+  it('is false with no passed steps and true with passed steps and no active instance', async () => {
+    const h = harness();
+    h.deps.repo.findAnyActiveInstanceForUser.mockResolvedValue(null as never);
+    expect((await h.service.getState(USER, LAB)).environmentStale).toBe(false);
+    h.passStep('s1');
+    expect((await h.service.getState(USER, LAB)).environmentStale).toBe(true);
+  });
+
+  it('is true when the active instance is not the one the steps were passed on, false when it is', async () => {
+    const h = harness();
+    h.mark('LAB_STEP_PASSED', { stepId: 's1', instanceId: 999 });
+    expect((await h.service.getState(USER, LAB)).environmentStale).toBe(true);
+    const same = harness();
+    same.mark('LAB_STEP_PASSED', { stepId: 's1', instanceId: INSTANCE });
+    expect((await same.service.getState(USER, LAB)).environmentStale).toBe(false);
+  });
+
+  it('is false once the lab is completed', async () => {
+    const h = harness({ steps: [s1] });
+    h.deps.repo.findAnyActiveInstanceForUser.mockResolvedValue(null as never);
+    h.passStep('s1');
+    h.mark('LAB_COMPLETED');
+    expect((await h.service.getState(USER, LAB)).environmentStale).toBe(false);
+  });
+});
+
+describe('completion bonus single source of truth', () => {
+  it('shows, totals and pays spec.completionBonus scaled by the difficulty multiplier, for every multiplier', async () => {
+    for (const [multiplier, expected] of [[1, 20], [1.25, 25], [1.5, 30]] as const) {
+      const display = harness({ steps: [task('s1', { points: 10 })], completionBonus: 20, multiplier });
+      const state = await display.service.getState(USER, LAB);
+      expect(state.completionBonus).toBe(expected);
+      expect(state.totals.pointsAvailable).toBe(Math.round(10 * multiplier) + expected);
+
+      const paid = harness({ steps: [task('s1', { points: 10 })], completionBonus: 20, multiplier });
+      const result = await paid.service.check(USER, INSTANCE, 's1');
+      expect(result.completion?.completionBonus).toBe(expected);
+      expect(paid.award.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ key: awardKeys.labDone(LAB), points: expected }));
+    }
   });
 });
 

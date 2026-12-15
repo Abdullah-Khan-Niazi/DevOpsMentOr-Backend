@@ -87,6 +87,8 @@ export interface LabDetailDto extends LabDto {
   stepCount: number;
   /** Sum of step points plus the completion bonus. */
   pointsAvailable: number;
+  /** Scaled completion bonus (`labCompletionBonus`): the same number that is paid and shown on completion. */
+  completionBonus: number;
   tasks: LearnerLabTaskDto[];
   steps: LabStepSummaryDto[];
   resources: LabResourcesDto;
@@ -103,6 +105,10 @@ export interface LearnerLabStepDto {
   position: number;
   title: string;
   kind: LabStepKind;
+  /** Which environment tabs the step needs: terminal only, web UI only, or both. */
+  surface: 'terminal' | 'gui' | 'both';
+  /** Web service port shown for `gui`/`both` steps (step port, else the lab's); null for terminal steps. */
+  servicePort: number | null;
   status: LabStepStatus;
   /** Markdown; null while the step is locked. */
   instructions: string | null;
@@ -130,6 +136,8 @@ export interface LabStepsStateDto {
   labName: string;
   mode: LabMode;
   scenarioIntro: string;
+  /** Which view of the environment opens first; terminal first unless the spec says otherwise. */
+  surface: { primary: 'terminal' | 'service'; servicePort: number | null };
   tasks: LearnerLabTaskDto[];
   steps: LearnerLabStepDto[];
   resources: LabResourcesDto;
@@ -154,6 +162,27 @@ export interface LabStepsStateDto {
   } | null;
   /** The learner's active instance of ANOTHER lab (the frontend offers to end it). */
   otherActiveInstance: { instanceId: number; labId: number; labName: string } | null;
+  /**
+   * True when the learner has passed steps (lab not completed) that were passed in an earlier environment:
+   * there is no active instance for this lab, or the active instance is not the one they were passed on.
+   * The UI warns that the machine does not contain that work and offers `POST /labs/:labId/reset`.
+   */
+  environmentStale: boolean;
+}
+
+/** Result of `POST /labs/:labId/reset`: the fresh snapshot plus what the reset did. */
+export interface LabProgressResetResultDto {
+  /** Same DTO as `GET /labs/:labId/steps` (every step back to locked/current, no passed steps). */
+  state: LabStepsStateDto;
+  reset: {
+    labId: number;
+    /** The lab had a completion marker before the reset. */
+    wasCompleted: boolean;
+    /** XP for this lab was already paid earlier; re-passing steps and re-completing pays nothing again. */
+    xpAlreadyAwarded: boolean;
+    /** Deleted progress rows by kind. */
+    removed: { stepsPassed: number; attempts: number; hintsRevealed: number; stages: number; completions: number };
+  };
 }
 
 /** XP change produced by a mutation plus the resulting balance. */
@@ -177,7 +206,14 @@ export interface LabStepCheckResultDto {
   penalties: { wrongAnswer: number; guess: number };
   nextStepId: string | null;
   labCompleted: boolean;
-  completion: null | { completedAt: string; completionBonus: number; completedLessonIds: number[] };
+  completion: null | {
+    completedAt: string;
+    /** The scaled bonus of the lab (the amount the lab is worth). */
+    completionBonus: number;
+    /** What this completion actually paid: 0 when the bonus was already paid before a progress reset. */
+    bonusAwarded: number;
+    completedLessonIds: number[];
+  };
   xp: XpDeltaDto;
 }
 
@@ -407,6 +443,11 @@ export interface AdminLabDetailDto extends AdminLabDto {
   spec: LabSpecV3 | null;
   specIssues: LabSpecIssue[];
   walkthroughMd: string | null;
+  /**
+   * What the learner is paid for the completion: `spec.completionBonus` is the BASE value, scaled by the lab's
+   * difficulty multiplier (the same `labCompletionBonus` used for the award and the learner display).
+   */
+  scoring: { pointsMultiplier: number; completionBonusBase: number | null; completionBonusScaled: number | null };
 }
 
 /** Save/update response: the lab plus authoring warnings and the number of live instances the save affects. */
