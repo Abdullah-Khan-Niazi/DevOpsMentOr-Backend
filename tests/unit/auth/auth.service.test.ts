@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { UserStatus } from '../../../src/shared/constants';
 import { AuthService } from '../../../src/features/auth/services/auth.service';
@@ -589,6 +590,71 @@ describe('AuthService', () => {
       await expect(consumePendingOAuth(result.ticket)).resolves.toBeNull();
       await expect(service.completeOAuthRegistration({ ticket: result.ticket, accountType: 'individual' } as never))
         .rejects.toMatchObject({ statusCode: 400, errors: [{ code: 'OAUTH_PENDING_INVALID' }] });
+    });
+
+    describe('provider sign in for an existing account', () => {
+      const verifier = 'v'.repeat(43);
+      const challenge = createHash('sha256').update(verifier).digest('base64url');
+      const google = { provider: 'google', providerId: 'g-1', email: 'jane@example.com', name: 'Jane', emailVerified: true } as const;
+
+      async function ticketFor(clientChallenge: string | undefined = challenge): Promise<string> {
+        vi.mocked(users.findByEmail).mockResolvedValue(activeUser);
+        vi.mocked(users.findById).mockResolvedValue(activeUser);
+        const result = await service.oauthCallback(google, { redirect: '/labs', clientChallenge }, meta);
+        return (result as { ticket: string }).ticket;
+      }
+
+      it('the callback only issues a ticket; no session exists until it is redeemed', async () => {
+        const ticket = await ticketFor();
+        expect(ticket).toMatch(/^[0-9a-f]{48}$/);
+        expect(sessions.create).not.toHaveBeenCalled();
+      });
+
+      it('the starting tab redeems the ticket with its verifier and gets a normal login session', async () => {
+        const ticket = await ticketFor();
+        const result = await service.completeOAuthLogin({ ticket, verifier }, meta);
+        expect(result.user.email).toBe('jane@example.com');
+        expect(result.tokens.accessToken).toBe('access-token');
+        expect(sessions.create).toHaveBeenCalledWith(expect.objectContaining({ userId: 1 }));
+        expect(loginHistory.create).toHaveBeenCalledWith(
+          expect.objectContaining({ isSuccessful: true, loginType: 'google' }),
+        );
+      });
+
+      it('a ticket is single use', async () => {
+        const ticket = await ticketFor();
+        await service.completeOAuthLogin({ ticket, verifier }, meta);
+        await expect(service.completeOAuthLogin({ ticket, verifier }, meta)).rejects.toMatchObject({
+          errors: [{ code: 'OAUTH_SESSION_INVALID' }],
+        });
+      });
+
+      it('another browser without the verifier cannot use a leaked ticket, and the ticket is burnt', async () => {
+        const ticket = await ticketFor();
+        await expect(
+          service.completeOAuthLogin({ ticket, verifier: 'x'.repeat(43) }, meta),
+        ).rejects.toMatchObject({ errors: [{ code: 'OAUTH_SESSION_INVALID' }] });
+        expect(sessions.create).not.toHaveBeenCalled();
+        await expect(service.completeOAuthLogin({ ticket, verifier }, meta)).rejects.toMatchObject({
+          errors: [{ code: 'OAUTH_SESSION_INVALID' }],
+        });
+      });
+
+      it('an account that was suspended between the callback and the redemption gets no session', async () => {
+        const ticket = await ticketFor();
+        vi.mocked(users.findById).mockResolvedValue({ ...activeUser, isActive: false, status: UserStatus.SUSPENDED } as UserWithRoles);
+        await expect(service.completeOAuthLogin({ ticket, verifier }, meta)).rejects.toMatchObject({
+          errors: [{ code: 'OAUTH_SESSION_INVALID' }],
+        });
+        expect(sessions.create).not.toHaveBeenCalled();
+      });
+
+      it('a flow that started without a browser challenge is refused', async () => {
+        vi.mocked(users.findByEmail).mockResolvedValue(activeUser);
+        await expect(service.oauthCallback(google, { redirect: '/labs' }, meta)).rejects.toMatchObject({
+          code: 'state_mismatch',
+        });
+      });
     });
 
     it('an unknown pending token is OAUTH_PENDING_INVALID', async () => {

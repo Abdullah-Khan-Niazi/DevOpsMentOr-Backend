@@ -79,6 +79,16 @@ export class AuthController {
     return sendSuccess(res, issueSession(res, result), 'Login successful.', HTTP_STATUS.OK);
   }
 
+  /** Redeems the OAuth callback ticket: the same response shape and cookies as a password login. */
+  async oauthSession(req: Request, res: Response): Promise<Response> {
+    const { ticket, verifier } = req.body as { ticket: string; verifier: string };
+    const result = await authService.completeOAuthLogin(
+      { ticket, verifier },
+      { ipAddress: req.ip, userAgent: req.headers['user-agent'] },
+    );
+    return sendSuccess(res, issueSession(res, result), 'Login successful.', HTTP_STATUS.OK);
+  }
+
   getCsrfToken(req: Request, res: Response): Response {
     const csrfToken = ensureCsrfCookie(req, res);
     return sendSuccess(res, { csrfToken }, 'CSRF token ready.', HTTP_STATUS.OK);

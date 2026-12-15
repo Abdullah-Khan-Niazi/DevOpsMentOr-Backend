@@ -8,6 +8,7 @@ import { leaderboardComputationJob } from '../features/gamification';
 import { planService, subscriptionExpiryJob } from '../features/billing';
 import { emailAdapter } from '../features/notifications';
 import { startObservability, stopObservability } from '../shared/observability';
+import { describeAuthDeployment } from './config/auth-deployment';
 
 export async function startServer(): Promise<void> {
   await connectDatabase();
@@ -18,6 +19,10 @@ export async function startServer(): Promise<void> {
   const mail = await emailAdapter.syncDefaults();
   if (mail.inserted || mail.upgraded) {
     logger.info(mail, 'Email template catalog synchronised');
+  }
+
+  for (const finding of describeAuthDeployment(env)) {
+    logger[finding.level]({ check: finding.check }, finding.message);
   }
 
   const app = createApp();

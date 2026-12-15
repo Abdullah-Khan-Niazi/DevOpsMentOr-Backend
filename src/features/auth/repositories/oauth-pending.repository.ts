@@ -63,3 +63,36 @@ export async function peekPendingOAuth(token: string): Promise<PendingOAuth | nu
     return null;
   }
 }
+
+const SESSION_PREFIX = 'oauth_session:';
+const SESSION_TTL_SECONDS = 60;
+
+/** An identity the provider confirmed and we matched to an active account, waiting to become a session. */
+export interface OAuthSessionTicket {
+  userId: number;
+  provider: OAuthProvider;
+  /** S256 challenge of the secret held by the browser tab that started the flow. */
+  challenge: string;
+  redirect?: string;
+}
+
+/**
+ * Parks a matched account behind a 60 second, single-use ticket. No token exists yet: the session is
+ * created only when the starting tab redeems the ticket with the matching verifier.
+ */
+export async function createOAuthSessionTicket(record: OAuthSessionTicket): Promise<string> {
+  const token = randomBytes(24).toString('hex');
+  await redisClient.set(`${SESSION_PREFIX}${token}`, JSON.stringify(record), 'EX', SESSION_TTL_SECONDS);
+  return token;
+}
+
+/** Atomic read-and-delete (GETDEL): a ticket can be redeemed once, even under concurrent requests. */
+export async function consumeOAuthSessionTicket(token: string): Promise<OAuthSessionTicket | null> {
+  const raw = await redisClient.getdel(`${SESSION_PREFIX}${token}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as OAuthSessionTicket;
+  } catch {
+    return null;
+  }
+}

@@ -11,6 +11,8 @@ export interface OAuthStateRecord {
   redirect: string;
   /** PKCE verifier (Google only). */
   verifier?: string;
+  /** S256 challenge of a secret held by the browser tab that started the flow. */
+  clientChallenge?: string;
 }
 
 /** Stores the in-flight authorization request keyed by `state` (10 minute TTL). */
