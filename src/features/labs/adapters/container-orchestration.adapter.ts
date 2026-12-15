@@ -134,7 +134,8 @@ const httpProbeSchema = z.object({
 const HEALTH_TIMEOUT_MS = 3_000;
 const INSTANCE_LOOKUP_TIMEOUT_MS = 5_000;
 const INSTANCE_CONTROL_TIMEOUT_MS = 15_000;
-const INSTANCE_CREATE_TIMEOUT_MS = 30_000;
+// Must exceed the engine readiness window (30 s) plus container create + sysbox start; slow images (Jenkins, Prometheus/Grafana) need ~40-60 s.
+const INSTANCE_CREATE_TIMEOUT_MS = 75_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 15_000;
 const TIMEOUT_GRACE_MS = 5_000;
 const IMAGES_TIMEOUT_MS = 10_000;

@@ -31,6 +31,7 @@ export interface AdminCouponServiceDeps {
     | 'findCouponById'
     | 'insertCoupon'
     | 'updateCoupon'
+    | 'deleteCoupon'
   >;
   audit: typeof auditLogService;
 }
@@ -169,6 +170,32 @@ export class AdminCouponService {
       throw new NotFoundError('Coupon could not be loaded.');
     }
     return toDto(row);
+  }
+
+  /**
+   * Delete a coupon that was never redeemed. A redeemed coupon is part of the order history, so
+   * it can only be deactivated (409).
+   */
+  async remove(couponId: number, actor: BillingActor): Promise<void> {
+    const existing = await this.deps.repo.findCouponById(couponId);
+    if (!existing) {
+      throw new NotFoundError('Coupon not found.');
+    }
+    if (existing.usedCount > 0) {
+      throw new ConflictError(
+        'COUPON_IN_USE: This coupon has been redeemed, so it cannot be deleted. Deactivate it instead.',
+      );
+    }
+    await this.deps.repo.deleteCoupon(couponId);
+    await this.deps.audit.record({
+      adminUserId: actor.userId,
+      action: AUDIT_ACTIONS.DELETE_COUPON,
+      targetType: 'coupon',
+      targetId: couponId,
+      changes: { code: existing.code },
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+    });
   }
 }
 

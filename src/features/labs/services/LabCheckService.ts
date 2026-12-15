@@ -14,10 +14,13 @@ import { containerOrchestrationAdapter } from '../adapters/container-orchestrati
 /** Counts shell history lines across root and every home directory (guess detection, contracts 4.1). */
 export const HISTORY_COUNT_COMMAND = 'cat /root/.bash_history /home/*/.bash_history 2>/dev/null | wc -l';
 
-/** Total budget for all setup commands of one stage (contracts 4.1). */
-const SETUP_TOTAL_BUDGET_MS = 60_000;
+/**
+ * Total budget for all setup commands of one stage (contracts 4.1). Sized for images whose setup restarts a
+ * slow service and waits for it (Jenkins controller restart + readiness loop), not for quick file writes.
+ */
+const SETUP_TOTAL_BUDGET_MS = 180_000;
 /** Per setup command ceiling; the remaining total budget caps it further. */
-const SETUP_COMMAND_TIMEOUT_MS = 30_000;
+const SETUP_COMMAND_TIMEOUT_MS = 150_000;
 
 export interface CheckOutcome {
   passed: boolean;
@@ -88,6 +91,25 @@ function matchesContent(content: string, expect: LabStepExpect): boolean {
   }
 }
 
+/**
+ * `output` checks judge what the command printed, not how it exited: lab steps
+ * deliberately run scripts that crash or exit non-zero (a TypeError traceback, a
+ * "halted" gate) and then expect that text. Only stdout is judged (a seed that wants
+ * stderr says `2>&1`), so an error echo such as `"x" not found` can never satisfy a
+ * `contains x` expectation. A command that could not run at all (126/127) with no
+ * output never passes, and numeric checks need real output (empty is not 0).
+ */
+function outputCheckPasses(exitCode: number, stdout: string, expect: LabStepExpect): boolean {
+  const content = stdout.trim();
+  if (content === '' && (exitCode === 126 || exitCode === 127)) {
+    return false;
+  }
+  if (expect.mode === 'numeric' && content === '') {
+    return false;
+  }
+  return matchesContent(content, expect);
+}
+
 export class LabCheckService {
   constructor(private readonly deps: LabCheckServiceDeps = defaultDeps()) {}
 
@@ -140,7 +162,7 @@ export class LabCheckService {
     if (check.type === 'command') {
       passed = result.exitCode === check.expect.value;
     } else if (check.type === 'output') {
-      passed = result.exitCode === 0 && matchesContent(result.stdout.trim(), check.expect);
+      passed = outputCheckPasses(result.exitCode, result.stdout, check.expect);
     } else if (check.expect.mode === 'exitCode') {
       passed = result.exitCode === check.expect.value;
     } else {
@@ -150,7 +172,7 @@ export class LabCheckService {
   }
 
   /**
-   * Runs setup commands in order under one 60 s budget. A non-zero exit,
+   * Runs setup commands in order under one 180 s budget. A non-zero exit,
    * a timeout or an exhausted budget throws 503 LAB_ENV_UNREACHABLE. Only the
    * instance id and command index are logged, never the command text.
    */
@@ -227,4 +249,13 @@ export function normalizeAnswer(value: string, mode: LabAnswerNormalize): string
 /** Positive awards scale by the difficulty multiplier (contracts 11.3); penalties are never scaled. */
 export function scalePoints(points: number, multiplier: number): number {
   return Math.max(0, Math.round(points * multiplier));
+}
+
+/**
+ * The ONE source of truth for a lab's completion bonus: `spec.completionBonus` is the base value and the
+ * difficulty multiplier scales it exactly like step points. The learner state, the lab detail, the award
+ * written on completion and the admin preview all call this, so what is shown is what is paid.
+ */
+export function labCompletionBonus(spec: { completionBonus: number }, multiplier: number): number {
+  return scalePoints(spec.completionBonus, multiplier);
 }

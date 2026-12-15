@@ -754,23 +754,62 @@ export class ProgressRepository {
     return new Map(rows.map((row) => [row.userId, row.value]));
   }
 
-  /** Last access per user across many users (class/org tables). */
+  /**
+   * Last activity per user across many users (class/org tables): the later of
+   * the newest progress row access and the newest activity-log entry, so a
+   * student who only started a lesson/quiz is never shown as "Never" active.
+   */
   async lastAccessForUsers(userIds: number[]): Promise<Map<number, Date>> {
     if (userIds.length === 0) {
       return new Map();
     }
-    const rows = await db
-      .select({ userId: userProgress.userId, value: max(userProgress.lastAccessedAt) })
-      .from(userProgress)
-      .where(inArray(userProgress.userId, userIds))
-      .groupBy(userProgress.userId);
+    const [progressRows, activityRows] = await Promise.all([
+      db
+        .select({ userId: userProgress.userId, value: max(userProgress.lastAccessedAt) })
+        .from(userProgress)
+        .where(inArray(userProgress.userId, userIds))
+        .groupBy(userProgress.userId),
+      db
+        .select({ userId: activityLogs.userId, value: max(activityLogs.createdAt) })
+        .from(activityLogs)
+        .where(inArray(activityLogs.userId, userIds))
+        .groupBy(activityLogs.userId),
+    ]);
     const lastActive = new Map<number, Date>();
-    for (const row of rows) {
-      if (row.value) {
+    for (const row of [...progressRows, ...activityRows]) {
+      if (!row.value) continue;
+      const current = lastActive.get(row.userId);
+      if (!current || row.value > current) {
         lastActive.set(row.userId, row.value);
       }
     }
     return lastActive;
+  }
+
+  /**
+   * Published courses a user touched according to the activity log
+   * (`details.courseId` of lesson/module/course events). Complements
+   * `listStartedCourses` for learners whose progress rows were never written.
+   */
+  async listActivityCourses(userId: number): Promise<CourseOptionRow[]> {
+    const courseIdExpr = sql<number | null>`CAST(JSON_UNQUOTE(JSON_EXTRACT(${activityLogs.details}, '$.courseId')) AS UNSIGNED)`;
+    const rows = await db
+      .select({ courseId: courseIdExpr, lastAccessedAt: max(activityLogs.createdAt) })
+      .from(activityLogs)
+      .where(and(eq(activityLogs.userId, userId), sql`JSON_EXTRACT(${activityLogs.details}, '$.courseId') IS NOT NULL`))
+      .groupBy(courseIdExpr);
+    const courseIds = rows.map((row) => Number(row.courseId)).filter((id) => Number.isInteger(id) && id > 0);
+    if (courseIds.length === 0) {
+      return [];
+    }
+    const courses = await db
+      .select({ courseId: academyCourses.courseId, title: academyCourses.title })
+      .from(academyCourses)
+      .where(and(inArray(academyCourses.courseId, courseIds), eq(academyCourses.isPublished, true)));
+    const lastById = new Map(rows.map((row) => [Number(row.courseId), row.lastAccessedAt ?? null]));
+    return courses
+      .map((course) => ({ courseId: course.courseId, title: course.title, lastAccessedAt: lastById.get(course.courseId) ?? null }))
+      .sort((a, b) => (b.lastAccessedAt?.getTime() ?? 0) - (a.lastAccessedAt?.getTime() ?? 0));
   }
 
   /** Courses a user has started (any progress row), published only, most recent first. */
@@ -1214,9 +1253,14 @@ export class ProgressRepository {
       .orderBy(asc(users.fullName));
   }
 
+  /**
+   * One row per student of the organization. A student enrolled in several
+   * classes (or holding several memberships) is collapsed by user id; the
+   * class names are joined so no information is lost.
+   */
   async listOrgStudents(orgId: number): Promise<Array<ClassStudentRow & { className: string | null }>> {
-    return db
-      .selectDistinct({
+    const rows = await db
+      .select({
         userId: teamMembers.userId,
         fullName: users.fullName,
         email: users.email,
@@ -1227,7 +1271,29 @@ export class ProgressRepository {
       .innerJoin(teams, eq(teams.teamId, teamMembers.teamId))
       .innerJoin(users, eq(users.userId, teamMembers.userId))
       .where(and(eq(teams.organizationId, orgId), eq(teamMembers.role, 'member'), eq(teamMembers.isActive, true)))
-      .orderBy(asc(users.fullName));
+      .orderBy(asc(users.fullName), asc(teamMembers.userId), asc(teams.teamName));
+
+    const byUser = new Map<number, ClassStudentRow & { className: string | null }>();
+    const classNames = new Map<number, string[]>();
+    for (const row of rows) {
+      const existing = byUser.get(row.userId);
+      if (!existing) {
+        byUser.set(row.userId, row);
+        classNames.set(row.userId, row.className ? [row.className] : []);
+        continue;
+      }
+      if (row.joinedAt && (!existing.joinedAt || row.joinedAt < existing.joinedAt)) {
+        existing.joinedAt = row.joinedAt;
+      }
+      const names = classNames.get(row.userId)!;
+      if (row.className && !names.includes(row.className)) {
+        names.push(row.className);
+      }
+    }
+    return [...byUser.values()].map((row) => {
+      const names = classNames.get(row.userId) ?? [];
+      return { ...row, className: names.length > 0 ? names.join(', ') : null };
+    });
   }
 
   /** Published courses assigned to a class, in assignment order (staff course selector). */

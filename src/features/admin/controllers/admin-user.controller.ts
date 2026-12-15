@@ -88,6 +88,11 @@ export class AdminUserController {
     const admins = await adminUserService.listPlatformAdmins();
     return sendSuccess(res, admins, 'Platform admins retrieved successfully.');
   }
+
+  async revokePlatformAdmin(req: Request, res: Response): Promise<Response> {
+    const result = await adminUserService.revokePlatformAdmin(actorFrom(req), Number(req.params.userId));
+    return sendSuccess(res, result, 'Platform admin access revoked.');
+  }
 }
 
 export const adminUserController = new AdminUserController();

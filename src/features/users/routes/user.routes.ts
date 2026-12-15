@@ -92,10 +92,11 @@ userRoutes.post(
  *     tags: [Users]
  *     summary: List own skills (USR-05)
  */
+// Reading is not permission-gated: roles without `users:skills:manage`
+// (e.g. guest) simply have no skills and get an empty list instead of a 403.
 userRoutes.get(
   '/me/skills',
   authenticate,
-  authorizePermissions(PERMISSIONS.USERS_SKILLS_MANAGE),
   asyncHandler((req, res) => userController.getMySkills(req, res)),
 );
 

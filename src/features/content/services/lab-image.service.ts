@@ -1,5 +1,6 @@
 import { ConflictError, ERROR_CODES, NotFoundError } from '../../../shared/errors';
 import { containerOrchestrationAdapter } from '../../labs/adapters/container-orchestration.adapter';
+import { effectiveWebPorts } from './lab-image-ports';
 import type { LabImageDto, LabImageSyncResultDto } from '../dto/content.dto';
 import { labImageRepository, type LabImageRepository, type LabImageRow } from '../repositories/lab-image.repository';
 
@@ -52,7 +53,7 @@ export function toLabImageDto(row: LabImageRow): LabImageDto {
     toolchain: row.toolchain,
     description: row.description,
     shellUser: row.shellUser,
-    exposedPorts: row.exposedPorts ?? [],
+    exposedPorts: effectiveWebPorts(row.toolchain, row.exposedPorts),
     requiresSysbox: row.requiresSysbox,
     defaultCpu: row.defaultCpu,
     defaultRamMb: row.defaultRamMb,
@@ -89,7 +90,7 @@ export class LabImageService {
         toolchain: image.toolchain,
         description: image.description.length > 0 ? image.description : null,
         shellUser: image.shellUser,
-        exposedPorts: image.exposedPorts,
+        exposedPorts: effectiveWebPorts(image.toolchain, image.exposedPorts),
         requiresSysbox: image.requiresSysbox,
         isActive: true,
       };

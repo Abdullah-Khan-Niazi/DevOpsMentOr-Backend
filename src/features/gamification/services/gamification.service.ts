@@ -1,3 +1,5 @@
+import type { INotificationsRepository } from '../../notifications/repositories/notifications.repository';
+import { notificationsRepository } from '../../notifications/repositories/notifications.repository';
 import type { LabCompletionEvent } from '../../labs/dto/labs.dto';
 import type { ProgressService } from '../../progress/services/ProgressService';
 import { progressService } from '../../progress/services/ProgressService';
@@ -34,6 +36,8 @@ export interface GamificationServiceDeps {
   handler: Pick<GamificationEventHandler, 'handleProgressSnapshot'>;
   leaderboard: Pick<LeaderboardService, 'getGamificationSummary' | 'refreshUserTotals'>;
   certificates: Pick<CertificateService, 'issueCertificate'>;
+  /** In-app notification writer for unlock toasts; defaults to the notifications repository. */
+  notifications?: Pick<INotificationsRepository, 'getPreferences' | 'insertNotification'>;
 }
 
 function defaultDeps(): GamificationServiceDeps {
@@ -43,6 +47,7 @@ function defaultDeps(): GamificationServiceDeps {
     handler: gamificationEventHandler,
     leaderboard: leaderboardService,
     certificates: certificateService,
+    notifications: notificationsRepository,
   };
 }
 
@@ -132,6 +137,8 @@ export class GamificationService {
   async afterLearningEvent(userId: number): Promise<GamificationEventResult> {
     const snapshot = await this.deps.repo.getLearnerSnapshot(userId);
     const result = await this.deps.handler.handleProgressSnapshot(snapshot);
+    // Unlocks are already committed: notify before the steps below, which may throw.
+    await this.notifyUnlocks(userId, result);
     const certificateCourseIds = await this.issueMissingCertificates(userId, snapshot.completedCourseIds);
     await this.deps.leaderboard.refreshUserTotals(userId);
     return {
@@ -155,6 +162,48 @@ export class GamificationService {
   /** §02 forward hook: summary for F2 profile dashboard / F8 analytics. */
   async getGamificationSummary(userId: number): Promise<GamificationSummary> {
     return this.deps.leaderboard.getGamificationSummary(userId);
+  }
+
+  /**
+   * Writes one in-app notification per new achievement or badge so the learner
+   * sees the unlock (bell + inbox). In-app only (no email per unlock), honours
+   * the learner's `in_app_enabled` preference, and never throws into the
+   * learning event that triggered it.
+   */
+  private async notifyUnlocks(
+    userId: number,
+    result: Pick<GamificationEventResult, 'achievementsUnlocked' | 'badgesAwarded'>,
+  ): Promise<void> {
+    const notifications = this.deps.notifications;
+    if (!notifications) {
+      return;
+    }
+    const items = [
+      ...result.achievementsUnlocked.map((item) => ({
+        type: 'achievement' as const,
+        title: 'Achievement unlocked',
+        message:
+          item.pointsAwarded > 0
+            ? `${item.achievementName}. +${item.pointsAwarded} XP.`
+            : `${item.achievementName}.`,
+      })),
+      ...result.badgesAwarded.map((item) => ({
+        type: 'badge' as const,
+        title: 'Badge earned',
+        message: `${item.badgeName}.`,
+      })),
+    ];
+    for (const item of items) {
+      try {
+        const preference = await notifications.getPreferences(userId, item.type);
+        if (preference && !preference.inAppEnabled) {
+          continue;
+        }
+        await notifications.insertNotification(userId, item.type, item.title, item.message, '/achievements', null);
+      } catch (error) {
+        logger.warn({ err: error, userId, type: item.type }, 'Unlock notification failed');
+      }
+    }
   }
 
   /**

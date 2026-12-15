@@ -92,6 +92,8 @@ export const emailDomainSchema = z
 export const inviteProfessorSchema = z
   .object({
     email: z.string().email('Invalid professor email.').transform((value) => value.trim().toLowerCase()),
+    /** Classes the professor is assigned to automatically once the invitation is accepted. */
+    classIds: z.array(z.number().int().positive()).max(25).optional(),
   })
   .strip();
 

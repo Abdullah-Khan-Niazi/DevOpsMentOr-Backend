@@ -134,27 +134,21 @@ describe('authorize middleware', () => {
   });
 
   it('authorizePermissions requires every permission', () => {
-    expect(() =>
-      authorizePermissions('a', 'b')(reqWith([], ['a', 'b']), res, next),
-    ).not.toThrow();
+    expect(() => authorizePermissions('a', 'b')(reqWith([], ['a', 'b']), res, next)).not.toThrow();
     expect(() => authorizePermissions('a', 'b')(reqWith([], ['a']), res, next)).toThrow(
       ForbiddenError,
     );
   });
 
   it('authorizeAnyPermissions requires at least one', () => {
-    expect(() =>
-      authorizeAnyPermissions('a', 'b')(reqWith([], ['b']), res, next),
-    ).not.toThrow();
+    expect(() => authorizeAnyPermissions('a', 'b')(reqWith([], ['b']), res, next)).not.toThrow();
     expect(() => authorizeAnyPermissions('a', 'b')(reqWith([], ['c']), res, next)).toThrow(
       ForbiddenError,
     );
   });
 
   it('rejects unauthenticated requests with Unauthorized', () => {
-    expect(() =>
-      authorizeRoles('org_admin')({} as Request, res, next),
-    ).toThrow(UnauthorizedError);
+    expect(() => authorizeRoles('org_admin')({} as Request, res, next)).toThrow(UnauthorizedError);
   });
 });
 

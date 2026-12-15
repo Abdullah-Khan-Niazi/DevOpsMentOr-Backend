@@ -67,8 +67,19 @@ export class AdminModerationController {
 
   /** OPS-33: resolve a report. */
   async resolveReport(req: Request, res: Response): Promise<Response> {
-    const report = await this.service.resolveReport(this.actor(req), Number(req.params.id));
+    const { removeContent } = (req.body ?? {}) as { removeContent?: boolean };
+    const report = await this.service.resolveReport(
+      this.actor(req),
+      Number(req.params.id),
+      removeContent === true,
+    );
     return sendSuccess(res, report, 'Report resolved.');
+  }
+
+  /** Claim a pending report (pending to reviewing). */
+  async startReview(req: Request, res: Response): Promise<Response> {
+    const report = await this.service.startReview(this.actor(req), Number(req.params.id));
+    return sendSuccess(res, report, 'Report is now under review.');
   }
 
   /** OPS-34: dismiss a report. */

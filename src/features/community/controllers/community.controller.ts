@@ -6,6 +6,8 @@ import type { CommentService } from '../services/comment.service';
 import { commentService } from '../services/comment.service';
 import type { LikeService } from '../services/like.service';
 import { likeService } from '../services/like.service';
+import type { AppealService } from '../services/appeal.service';
+import { appealService } from '../services/appeal.service';
 import type { ReportService } from '../services/report.service';
 import { reportService } from '../services/report.service';
 
@@ -16,7 +18,29 @@ export class CommunityController {
     private readonly comments: CommentService = commentService,
     private readonly likes: LikeService = likeService,
     private readonly reports: ReportService = reportService,
+    private readonly appeals: AppealService = appealService,
   ) {}
+
+  /** Whether the caller can appeal the removal of their own comment or review. */
+  async appealEligibility(req: Request, res: Response): Promise<Response> {
+    const result = await this.appeals.eligibility(
+      Number(req.user?.sub),
+      req.query.targetType as 'comment' | 'review',
+      Number(req.query.targetId),
+    );
+    return sendSuccess(res, result, 'Appeal status retrieved.');
+  }
+
+  /** File an appeal against a removal of the caller's own content. */
+  async createAppeal(req: Request, res: Response): Promise<Response> {
+    const body = req.body as {
+      targetType: 'comment' | 'review';
+      targetId: number;
+      message: string;
+    };
+    const result = await this.appeals.create(Number(req.user?.sub), body);
+    return sendSuccess(res, result, 'Appeal filed. A moderator will look at it.', 201);
+  }
 
   /** OPS-13: public approved-review list. */
   async listReviews(req: Request, res: Response): Promise<Response> {
@@ -89,7 +113,10 @@ export class CommunityController {
 
   /** OPS-18 (unlike): `DELETE /api/likes/:targetType/:targetId`. */
   async unlike(req: Request, res: Response): Promise<Response> {
-    const { targetType, targetId } = req.params as { targetType: 'comment' | 'review'; targetId: string };
+    const { targetType, targetId } = req.params as {
+      targetType: 'comment' | 'review';
+      targetId: string;
+    };
     const result = await this.likes.unlike(Number(req.user?.sub), targetType, Number(targetId));
     return sendSuccess(res, result, 'Content unliked.');
   }

@@ -42,6 +42,8 @@ export interface IAdminUserRepository {
   softDelete(userId: number): Promise<void>;
   restore(userId: number): Promise<void>;
   listPlatformAdmins(): Promise<PlatformAdminDto[]>;
+  /** Removes the platform_admin role and makes sure the user keeps the default learner role. */
+  revokePlatformAdmin(userId: number, assignedBy: number): Promise<void>;
 }
 
 export class AdminUserRepository implements IAdminUserRepository {
@@ -427,6 +429,21 @@ export class AdminUserRepository implements IAdminUserRepository {
       isBanned: row.isBanned,
       createdAt: row.createdAt.toISOString(),
     }));
+  }
+
+  async revokePlatformAdmin(userId: number, assignedBy: number): Promise<void> {
+    await db.transaction(async (tx) => {
+      const [adminRole] = await tx.select({ roleId: roles.roleId }).from(roles).where(eq(roles.roleName, ROLES.PLATFORM_ADMIN)).limit(1);
+      const [learnerRole] = await tx.select({ roleId: roles.roleId }).from(roles).where(eq(roles.roleName, ROLES.INDIVIDUAL_LEARNER)).limit(1);
+      if (adminRole) {
+        await tx.delete(userRoles).where(and(eq(userRoles.userId, userId), eq(userRoles.roleId, adminRole.roleId)));
+      }
+      const remaining = await tx.select({ roleId: userRoles.roleId }).from(userRoles).where(eq(userRoles.userId, userId)).limit(1);
+      if (remaining.length === 0 && learnerRole) {
+        await tx.insert(userRoles).values({ userId, roleId: learnerRole.roleId, assignedBy });
+      }
+    });
+    await sessionRepository.deactivateAllForUser(userId);
   }
 }
 

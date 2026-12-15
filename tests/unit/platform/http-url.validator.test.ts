@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { httpUrlSchema, positiveIdSchema } from '../../../src/shared/validators';
 
 describe('httpUrlSchema', () => {
-  it.each(['https://cdn.example.com/cover.png', 'http://localhost:5173/a?b=c', '  https://example.com/x  '])(
-    'accepts http(s) URL %s',
-    (value) => {
-      expect(httpUrlSchema.safeParse(value).success).toBe(true);
-    },
-  );
+  it.each([
+    'https://cdn.example.com/cover.png',
+    'http://localhost:5173/a?b=c',
+    '  https://example.com/x  ',
+  ])('accepts http(s) URL %s', (value) => {
+    expect(httpUrlSchema.safeParse(value).success).toBe(true);
+  });
 
   it('trims surrounding whitespace', () => {
     expect(httpUrlSchema.parse('  https://example.com/x  ')).toBe('https://example.com/x');

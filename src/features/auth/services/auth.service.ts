@@ -68,6 +68,7 @@ import { createPendingOAuth, consumePendingOAuth, peekPendingOAuth } from '../re
 import { orgService } from '../../orgs/services/org.service';
 import { classService } from '../../orgs/services/class.service';
 import { invitationRepository } from '../../orgs/repositories/invitation.repository';
+import { linkInviteService, readLinkInvite } from '../../orgs/services/link-invite.service';
 import type { OrgActor } from '../../orgs/dto/org.dto';
 import type { JwtPayload } from '../../../shared/types';
 import type { UserWithRoles } from '../../users/types';
@@ -94,6 +95,18 @@ export class AuthService {
   ): Promise<MessageResponseDto> {
     const existingEmail = await this.usersRepo.findByEmail(input.email);
     if (existingEmail) {
+      if (input.accountType === 'member' && existingEmail.isVerified) {
+        throw new ConflictError(
+          'ACCOUNT_EXISTS: An account with this email already exists. Sign in with it to accept your invitation.',
+        );
+      }
+      if (input.accountType === 'member') {
+        // The invitation was mailed to this address, so holding its token proves ownership:
+        // finish the abandoned sign-up and accept the invitation in one step.
+        const passwordHash = await passwordService.hash(input.password);
+        const salt = randomBytes(16).toString('hex');
+        return this.registerMember(input, passwordHash, salt, existingEmail.userId);
+      }
       if (!existingEmail.isVerified) {
         // Edge case: unverified user abandoned OTP verification screen and came back to sign up again.
         // Update password hash, record origin country, and re-send fresh OTP without 409 conflict error.
@@ -213,40 +226,84 @@ export class AuthService {
     input: Extract<RegisterDto, { accountType: 'member' }>,
     passwordHash: string,
     salt: string,
+    existingUserId?: number,
   ): Promise<MessageResponseDto> {
+    const email = input.email.trim().toLowerCase();
     const invite = await invitationRepository.findByToken(input.invitationCode);
-    if (!invite) {
+    const linkInvite = invite ? null : await readLinkInvite(input.invitationCode);
+
+    if (invite) {
+      if (invite.status === 'declined') {
+        throw new BadRequestError('INVITE_REVOKED: this invitation was withdrawn by the sender.');
+      }
+      if (invite.status !== 'pending') {
+        throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
+      }
+      if (invite.expiresAt.getTime() < Date.now()) {
+        throw new BadRequestError('INVITE_EXPIRED: this invitation has expired.');
+      }
+      if (invite.inviteeEmail.trim().toLowerCase() !== email) {
+        throw new ForbiddenError('This invitation was issued to a different email address.');
+      }
+    } else if (linkInvite) {
+      if (linkInvite.expiresAt.getTime() < Date.now()) {
+        throw new BadRequestError('INVITE_EXPIRED: this invitation has expired.');
+      }
+      if (linkInvite.email !== email) {
+        throw new ForbiddenError('This invitation was issued to a different email address.');
+      }
+    } else {
       throw new BadRequestError('INVALID_INVITATION: this invitation code is not valid.');
     }
-    if (invite.status !== 'pending') {
-      throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
-    }
-    if (invite.expiresAt.getTime() < Date.now()) {
-      throw new BadRequestError('INVITE_EXPIRED: this invitation has expired.');
-    }
-    if (invite.inviteeEmail.trim().toLowerCase() !== input.email.trim().toLowerCase()) {
-      throw new ForbiddenError('This invitation was issued to a different email address.');
+
+    let userId = existingUserId;
+    if (userId === undefined) {
+      const learnerRole =
+        linkInvite?.role === 'learner' ? await this.roles.findByName(ROLES.INDIVIDUAL_LEARNER) : null;
+      const user = await this.usersRepo.create({
+        username: input.username,
+        email: input.email,
+        passwordHash,
+        salt,
+        fullName: input.fullName,
+        roleIds: learnerRole ? [learnerRole.id] : [],
+      });
+      userId = user.userId;
+    } else {
+      await db
+        .update(users)
+        .set({ passwordHash, salt, fullName: input.fullName, updatedAt: new Date() })
+        .where(eq(users.userId, userId));
     }
 
-    const user = await this.usersRepo.create({
-      username: input.username,
-      email: input.email,
-      passwordHash,
-      salt,
-      fullName: input.fullName,
-      roleIds: [],
-    });
+    await db.update(users).set({ isVerified: true, updatedAt: new Date() }).where(eq(users.userId, userId));
+    await this.recordCountryOrigin(userId, input.countryCode);
 
-    await db.update(users).set({ isVerified: true, updatedAt: new Date() }).where(eq(users.userId, user.userId));
-    await this.recordCountryOrigin(user.userId, input.countryCode);
-    const accepted = await classService.acceptInvitation(user.userId, input.invitationCode);
+    let accepted: Awaited<ReturnType<typeof classService.acceptInvitation>>;
+    try {
+      accepted = invite
+        ? await classService.acceptInvitation(userId, input.invitationCode)
+        : await linkInviteService.accept(userId, linkInvite as NonNullable<typeof linkInvite>);
+    } catch (err) {
+      // The account must not be left half-created (the address would then be "taken" while
+      // the invitation still failed): remove an account this call created, then report.
+      if (existingUserId === undefined) {
+        await db
+          .delete(users)
+          .where(eq(users.userId, userId))
+          .catch((cleanupErr: unknown) =>
+            logger.warn({ cleanupErr, userId }, 'Could not remove account after failed invitation'),
+          );
+      }
+      throw err;
+    }
 
     logger.info(
-      { userId: user.userId, kind: accepted.kind, organization: accepted.organizationName },
+      { userId, kind: accepted.kind, organization: accepted.organizationName },
       'Member registered via invitation; email auto-verified via secure invitation token',
     );
     return {
-      message: 'Registration successful! You have been enrolled in the organization. You can now sign in.',
+      message: 'Registration successful! Your invitation was accepted. You can now sign in.',
     };
   }
 
@@ -1044,16 +1101,23 @@ export class AuthService {
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<AuthResponseDto> {
     const invite = await invitationRepository.findByToken(input.invitationCode);
-    if (!invite) {
+    const linkInvite = invite ? null : await readLinkInvite(input.invitationCode);
+    if (!invite && !linkInvite) {
       throw new BadRequestError('INVALID_INVITATION: this invitation code is not valid.');
     }
-    if (invite.status !== 'pending') {
-      throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
+    if (invite) {
+      if (invite.status === 'declined') {
+        throw new BadRequestError('INVITE_REVOKED: this invitation was withdrawn by the sender.');
+      }
+      if (invite.status !== 'pending') {
+        throw new BadRequestError('INVITE_ALREADY_USED: this invitation has already been used.');
+      }
+      if (invite.expiresAt.getTime() < Date.now()) {
+        throw new BadRequestError('INVITE_EXPIRED: this invitation has expired.');
+      }
     }
-    if (invite.expiresAt.getTime() < Date.now()) {
-      throw new BadRequestError('INVITE_EXPIRED: this invitation has expired.');
-    }
-    if (invite.inviteeEmail.trim().toLowerCase() !== pending.email.trim().toLowerCase()) {
+    const invitedEmail = (invite?.inviteeEmail ?? linkInvite?.email ?? '').trim().toLowerCase();
+    if (invitedEmail !== pending.email.trim().toLowerCase()) {
       throw new ForbiddenError(
         'This invitation was issued to a different email address than your provider account.',
       );
@@ -1070,7 +1134,20 @@ export class AuthService {
       isVerified: true,
     });
 
-    const accepted = await classService.acceptInvitation(user.userId, input.invitationCode);
+    let accepted: Awaited<ReturnType<typeof classService.acceptInvitation>>;
+    try {
+      accepted = invite
+        ? await classService.acceptInvitation(user.userId, input.invitationCode)
+        : await linkInviteService.accept(user.userId, linkInvite as NonNullable<typeof linkInvite>);
+    } catch (err) {
+      await db
+        .delete(users)
+        .where(eq(users.userId, user.userId))
+        .catch((cleanupErr: unknown) =>
+          logger.warn({ cleanupErr, userId: user.userId }, 'Could not remove account after failed invitation'),
+        );
+      throw err;
+    }
 
     await db.update(users).set({ isVerified: true, updatedAt: new Date() }).where(eq(users.userId, user.userId));
 

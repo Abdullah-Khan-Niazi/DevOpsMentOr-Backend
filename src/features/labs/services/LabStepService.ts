@@ -3,10 +3,11 @@ import { and, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import { pointsHistory } from '../../../app/database/schema';
 import { redisClient } from '../../../app/cache/redis';
-import { HTTP_STATUS } from '../../../shared/constants';
+import { AUDIT_ACTIONS, HTTP_STATUS } from '../../../shared/constants';
 import { AppError, ConflictError, ERROR_CODES, NotFoundError, ValidationError } from '../../../shared/errors';
 import { logger } from '../../../shared/logger';
 import { activityLogService, type ActivityLogService } from '../../progress/services/ActivityLogService';
+import { auditLogService, type AuditLogService } from '../../admin/services/audit-log.service';
 import { progressCompletionHooks } from '../../progress/services/progress-completion.hooks';
 import { awardService, type AwardService } from '../../gamification/services/award.service';
 import { awardKeys, escapeLike, parseAwardKey, type AwardKind } from '../../gamification/config/award-keys';
@@ -17,6 +18,7 @@ import type {
   LabStepCheckReason,
   LabStepCheckResultDto,
   LabStepStageResultDto,
+  LabProgressResetResultDto,
   LabResourcesDto,
   LabStepStatus,
   LabStepsStateDto,
@@ -29,7 +31,7 @@ import { entitlementService } from './EntitlementService';
 import type { VpnService } from './VpnService';
 import { vpnService } from './VpnService';
 import type { LabCheckService } from './LabCheckService';
-import { labCheckService, normalizeAnswer, scalePoints } from './LabCheckService';
+import { labCheckService, labCompletionBonus, normalizeAnswer, scalePoints } from './LabCheckService';
 import type { InstanceRow, LabActivityRow, LabRow, LabsRepository } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
 import { contentResourceService } from '../../content';
@@ -58,6 +60,8 @@ const LAB_AWARD_KINDS: ReadonlySet<AwardKind> = new Set<AwardKind>([
 
 const STATE_EVENT_TYPES = ['LAB_STEP_STAGED', 'LAB_STEP_PASSED', 'LAB_HINT_REVEALED', 'LAB_COMPLETED'];
 const PASS_EVENT_TYPES = ['LAB_STEP_PASSED', 'LAB_COMPLETED'];
+/** Every per-lab progress row a reset removes (LAB_STARTED stays: it carries the instance-to-lab link). */
+const RESET_EVENT_TYPES = [...STATE_EVENT_TYPES, 'LAB_STEP_FAILED'];
 const HINT_EVENT_TYPES = ['LAB_STEP_PASSED', 'LAB_HINT_REVEALED', 'LAB_COMPLETED'];
 
 /** Compare-and-delete: only the holder of the token releases the stage mutex. */
@@ -72,6 +76,8 @@ export interface LabStepServiceDeps {
     | 'getPointsMultiplier'
     | 'findInstanceForUser'
     | 'findAnyActiveInstanceForUser'
+    | 'findActiveInstanceForUser'
+    | 'deleteActivityByIds'
     | 'findLabStartTime'
     | 'listLabActivity'
     | 'findLatestStageRecord'
@@ -87,6 +93,7 @@ export interface LabStepServiceDeps {
   check: Pick<LabCheckService, 'evaluate' | 'runSetup' | 'readHistoryCount'>;
   award: Pick<AwardService, 'withUserLock' | 'apply' | 'balance'>;
   activity: Pick<ActivityLogService, 'recordEvent'>;
+  audit?: Pick<AuditLogService, 'record'>;
   progress: Pick<typeof progressCompletionHooks, 'completeLabItems' | 'afterCommit'>;
   gamification: Pick<GamificationService, 'afterLearningEvent'>;
   redis: Pick<typeof redisClient, 'set' | 'eval'>;
@@ -102,6 +109,7 @@ function defaultDeps(): LabStepServiceDeps {
     check: labCheckService,
     award: awardService,
     activity: activityLogService,
+    audit: auditLogService,
     progress: progressCompletionHooks,
     gamification: gamificationService,
     redis: redisClient,
@@ -119,6 +127,8 @@ interface LabContext {
 interface LabProgress {
   /** stepId -> time of the first LAB_STEP_PASSED. */
   passedAt: Map<string, Date>;
+  /** stepId -> instance the step was passed on (null for rows without it). */
+  passedInstanceId: Map<string, number | null>;
   /** stepId -> hint ids revealed for that step. */
   revealedHintIds: Map<string, Set<string>>;
   /** `${instanceId}:${stepId}` for every LAB_STEP_STAGED record. */
@@ -166,6 +176,7 @@ function readNumber(value: unknown): number | null {
 function buildProgress(rows: LabActivityRow[]): LabProgress {
   const progress: LabProgress = {
     passedAt: new Map(),
+    passedInstanceId: new Map(),
     revealedHintIds: new Map(),
     stagedKeys: new Set(),
     completedAt: null,
@@ -177,6 +188,7 @@ function buildProgress(rows: LabActivityRow[]): LabProgress {
       case 'LAB_STEP_PASSED':
         if (stepId && !progress.passedAt.has(stepId)) {
           progress.passedAt.set(stepId, row.createdAt);
+          progress.passedInstanceId.set(stepId, readNumber(details.instanceId));
         }
         break;
       case 'LAB_HINT_REVEALED': {
@@ -289,6 +301,26 @@ function assertRevealable(status: LabStepStatus): void {
   }
 }
 
+/** Request metadata for the reset audit row. */
+export interface ResetActor {
+  ipAddress?: string | null;
+  userAgent?: string | null;
+}
+
+/**
+ * Passed steps (lab not completed) that were passed in an environment other than the one running now:
+ * no active instance, or an active instance different from the one the step was passed on.
+ */
+function isEnvironmentStale(progress: LabProgress, activeInstanceId: number | null): boolean {
+  if (progress.passedAt.size === 0 || progress.completedAt !== null) {
+    return false;
+  }
+  if (activeInstanceId === null) {
+    return true;
+  }
+  return [...progress.passedInstanceId.values()].some((id) => id !== null && id !== activeInstanceId);
+}
+
 export class LabStepService {
   constructor(private readonly deps: LabStepServiceDeps = defaultDeps()) {}
 
@@ -334,6 +366,11 @@ export class LabStepService {
         position: index + 1,
         title: step.title,
         kind: step.kind,
+        surface: step.surface ?? 'terminal',
+        servicePort:
+          step.surface === 'gui' || step.surface === 'both'
+            ? (step.servicePort ?? spec.surface?.servicePort ?? null)
+            : null,
         status,
         instructions: status === 'locked' ? null : step.instructions,
         points: scalePoints(step.points, multiplier),
@@ -358,7 +395,7 @@ export class LabStepService {
       };
     });
 
-    const completionBonus = scalePoints(spec.completionBonus, multiplier);
+    const completionBonus = labCompletionBonus(spec, multiplier);
     const stepPointsTotal = steps.reduce((sum, step) => sum + step.points, 0);
     const totals = {
       pointsAvailable: stepPointsTotal + completionBonus,
@@ -385,6 +422,10 @@ export class LabStepService {
       labName: lab.labName,
       mode: spec.mode,
       scenarioIntro: spec.scenario.intro,
+      surface:
+        spec.surface?.primary === 'service' && spec.surface.servicePort !== undefined
+          ? { primary: 'service', servicePort: spec.surface.servicePort }
+          : { primary: 'terminal', servicePort: null },
       tasks: spec.tasks.map((task) => ({
         id: task.id,
         title: task.title,
@@ -399,7 +440,77 @@ export class LabStepService {
       totals,
       activeInstance,
       otherActiveInstance,
+      environmentStale: isEnvironmentStale(progress, activeInstance?.instanceId ?? null),
     };
+  }
+
+  /* ── Reset (POST /labs/:labId/reset) ──────────────────────────────────── */
+
+  /**
+   * Puts the lab back at step 1: deletes the learner's step, attempt, hint, stage and completion rows for this
+   * lab. Refused (409 LAB_ENVIRONMENT_ACTIVE) while an instance of the lab is pending, running or stopped.
+   * The XP ledger is untouched; award keys are once-only, so re-passing steps and re-completing pay nothing.
+   */
+  async resetProgress(userId: number, labId: number, actor: ResetActor = {}): Promise<LabProgressResetResultDto> {
+    const { lab } = await this.loadLab(userId, labId);
+
+    const summary = await this.deps.award.withUserLock(userId, async (tx) => {
+      const active = await this.deps.repo.findActiveInstanceForUser(userId, labId);
+      if (active) {
+        throw new ConflictError('End the lab environment before resetting your progress.', [
+          { code: ERROR_CODES.LAB_ENVIRONMENT_ACTIVE },
+        ]);
+      }
+      const rows = await this.deps.repo.listLabActivity(userId, labId, RESET_EVENT_TYPES, tx);
+      const count = (type: string) => rows.filter((row) => row.activityType === type).length;
+      const removed = {
+        stepsPassed: count('LAB_STEP_PASSED'),
+        attempts: count('LAB_STEP_FAILED'),
+        hintsRevealed: count('LAB_HINT_REVEALED'),
+        stages: count('LAB_STEP_STAGED'),
+        completions: count('LAB_COMPLETED'),
+      };
+      await this.deps.repo.deleteActivityByIds(
+        userId,
+        rows.map((row) => row.activityId),
+        tx,
+      );
+      const awarded = (await this.readLabLedger(userId, labId)).some(
+        (entry) => (entry.kind === 'lab_step' || entry.kind === 'lab_done') && entry.pointsChange > 0,
+      );
+      return { removed, wasCompleted: removed.completions > 0, xpAlreadyAwarded: awarded };
+    });
+
+    this.recordResetAudit(userId, labId, summary, actor);
+    const state = await this.getState(userId, labId);
+    return {
+      state,
+      reset: {
+        labId: lab.labId,
+        wasCompleted: summary.wasCompleted,
+        xpAlreadyAwarded: summary.xpAlreadyAwarded,
+        removed: summary.removed,
+      },
+    };
+  }
+
+  private recordResetAudit(
+    userId: number,
+    labId: number,
+    summary: { removed: Record<string, number>; wasCompleted: boolean; xpAlreadyAwarded: boolean },
+    actor: ResetActor,
+  ): void {
+    void Promise.resolve(
+      this.deps.audit?.record({
+        adminUserId: userId,
+        action: AUDIT_ACTIONS.RESET_LAB_PROGRESS,
+        targetType: 'lab',
+        targetId: labId,
+        changes: { ...summary.removed, wasCompleted: summary.wasCompleted, xpAlreadyAwarded: summary.xpAlreadyAwarded },
+        ipAddress: actor.ipAddress ?? null,
+        userAgent: actor.userAgent ?? null,
+      }),
+    ).catch((err: unknown) => logger.warn({ err, userId, labId }, 'Audit write failed'));
   }
 
   /* ── Stage (POST /labs/instances/:instanceId/steps/:stepId/stage) ─────── */
@@ -655,7 +766,7 @@ export class LabStepService {
       const allPassed = spec.steps.every((candidate) => passedAt.has(candidate.id));
       if (allPassed && completedAt === null) {
         // Completed labs stay complete: the bonus is paid once, even if steps are added later.
-        const completionBonus = scalePoints(spec.completionBonus, multiplier);
+        const completionBonus = labCompletionBonus(spec, multiplier);
         const pointsAvailable = spec.steps.reduce(
           (sum, candidate) => sum + scalePoints(candidate.points, multiplier),
           0,
@@ -687,7 +798,7 @@ export class LabStepService {
         delta += bonus.pointsChange;
         completedLessonIds = await this.deps.progress.completeLabItems(tx, userId, labId);
         completedAt = new Date(completedIso);
-        completion = { completedAt: completedIso, completionBonus, completedLessonIds };
+        completion = { completedAt: completedIso, completionBonus, bonusAwarded: bonus.pointsChange, completedLessonIds };
       }
 
       return {
@@ -949,7 +1060,7 @@ export class LabStepService {
       .where(eq(pointsHistory.userId, userId))
       .orderBy(desc(pointsHistory.historyId))
       .limit(1);
-    return rows[0]?.balance ?? 0;
+    return Math.max(0, rows[0]?.balance ?? 0);
   }
 
   private async toActiveInstance(

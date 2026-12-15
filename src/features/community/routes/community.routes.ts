@@ -9,7 +9,9 @@ import {
 import { asyncHandler } from '../../../shared/utils';
 import { communityController } from '../controllers/community.controller';
 import {
+  appealTargetQuerySchema,
   commentIdParamSchema,
+  createAppealSchema,
   createCommentSchema,
   createLikeSchema,
   createReportSchema,
@@ -96,6 +98,23 @@ communityRouter.post(
   authorizePermissions(PERMISSIONS.CONTENT_REPORT_CREATE),
   validateRequest(createReportSchema),
   asyncHandler((req, res) => communityController.createReport(req, res)),
+);
+
+/** Appeal status for the caller's own removed comment or review. */
+communityRouter.get(
+  '/appeals/eligibility',
+  authenticate,
+  validateRequest(appealTargetQuerySchema, 'query'),
+  asyncHandler((req, res) => communityController.appealEligibility(req, res)),
+);
+
+/** File an appeal against a removal. */
+communityRouter.post(
+  '/appeals',
+  authenticate,
+  rateLimit({ scope: 'community-appeals', windowSeconds: 60, max: 5 }),
+  validateRequest(createAppealSchema),
+  asyncHandler((req, res) => communityController.createAppeal(req, res)),
 );
 
 export { communityRouter };

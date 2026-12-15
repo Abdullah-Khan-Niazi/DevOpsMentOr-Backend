@@ -55,6 +55,8 @@ export class GamificationEventHandler {
   async handleProgressSnapshot(snapshot: LearnerProgressSnapshot): Promise<GamificationEventResult> {
     const userId = snapshot.userId;
     const { balance } = await this.deps.repo.getBalance(userId);
+    // Rewards credited earlier in this pass count toward later `points_balance` triggers.
+    let runningBalance = balance;
 
     const achievements = await this.deps.repo.listActiveAchievements();
     const unlockedIds = new Set<number>(await this.deps.repo.listUnlockedAchievementIds(userId));
@@ -67,7 +69,7 @@ export class GamificationEventHandler {
       const { unlocked, progressData } = this.deps.evaluator.evaluate(
         snapshot,
         { triggerType: achievement.triggerType, triggerValue: achievement.triggerValue },
-        { pointsBalance: balance },
+        { pointsBalance: runningBalance },
       );
       if (!unlocked) {
         continue;
@@ -75,6 +77,7 @@ export class GamificationEventHandler {
       const event = await this.unlockAchievement(userId, achievement, progressData);
       if (event) {
         unlockedIds.add(achievement.achievementId);
+        runningBalance += event.pointsAwarded;
         achievementsUnlocked.push(event);
       }
     }

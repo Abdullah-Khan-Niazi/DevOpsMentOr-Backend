@@ -149,6 +149,13 @@ adminRoutes.get(
 );
 
 adminRoutes.get(
+  '/audit-logs/export',
+  authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
+  validateRequest(auditLogQuerySchema, 'query'),
+  asyncHandler((req, res) => adminAuditController.exportCsv(req, res)),
+);
+
+adminRoutes.get(
   '/audit-logs',
   authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
   validateRequest(auditLogQuerySchema, 'query'),
@@ -193,6 +200,20 @@ adminRoutes.get(
   '/platform-admins',
   authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_INVITE),
   asyncHandler((req, res) => adminUserController.listPlatformAdmins(req, res)),
+);
+
+/**
+ * @openapi
+ * /admin/platform-admins/{userId}:
+ *   delete:
+ *     tags: [Admin]
+ *     summary: Revoke platform admin access (demotes to learner)
+ */
+adminRoutes.delete(
+  '/platform-admins/:userId',
+  authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_INVITE),
+  validateRequest(adminUserIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminUserController.revokePlatformAdmin(req, res)),
 );
 
 export { adminRoutes };

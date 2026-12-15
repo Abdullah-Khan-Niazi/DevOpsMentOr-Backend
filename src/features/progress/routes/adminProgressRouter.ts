@@ -10,8 +10,10 @@ const adminProgressRouter = Router();
 
 adminProgressRouter.use(authenticate);
 
+// `/progress/:userId` is the path the admin UI calls (GET /admin/progress/:id);
+// `/users/:userId/progress` is kept for existing API consumers.
 adminProgressRouter.get(
-  '/users/:userId/progress',
+  ['/progress/:userId', '/users/:userId/progress'],
   authorizePermissions(PERMISSIONS.PLATFORM_PROGRESS_READ),
   validateRequest(userIdParamSchema, 'params'),
   validateRequest(staffCourseQuerySchema, 'query'),

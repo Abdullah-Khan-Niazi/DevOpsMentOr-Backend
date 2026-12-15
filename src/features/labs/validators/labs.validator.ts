@@ -32,6 +32,14 @@ export const instanceIdParamSchema = z
   .object({ instanceId: z.coerce.number().int().positive() })
   .strip();
 
+/** `/labs/instances/:instanceId/services/:port/ready`. */
+export const instanceServiceParamSchema = z
+  .object({
+    instanceId: z.coerce.number().int().positive(),
+    port: z.coerce.number().int().min(1).max(65535),
+  })
+  .strip();
+
 /** Learner step routes: `/labs/instances/:instanceId/steps/:stepId/...`. */
 export const stepIdParamSchema = z
   .object({ stepId: stepIdSchema })

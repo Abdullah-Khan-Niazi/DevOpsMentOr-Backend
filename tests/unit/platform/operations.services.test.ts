@@ -8,7 +8,10 @@ import { ReportService } from '../../../src/features/community/services/report.s
 import { AdminModerationService } from '../../../src/features/community/services/admin-moderation.service';
 import { EventService } from '../../../src/features/operations/services/event.service';
 import { AnalyticsService } from '../../../src/features/analytics/services/analytics.service';
-import { emailAdapter } from '../../../src/features/notifications/adapters/email.adapter';
+import {
+  EmailAdapter,
+  emailAdapter,
+} from '../../../src/features/notifications/adapters/email.adapter';
 
 const now = new Date('2026-08-16T10:00:00Z');
 
@@ -44,14 +47,22 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
     it('skips the INSERT when in_app_enabled=false but still dispatches email', async () => {
       const repo = {
         getPreferences: vi.fn().mockResolvedValue({
-          userId: 7, type: 'event', emailEnabled: true, pushEnabled: true, inAppEnabled: false,
+          userId: 7,
+          type: 'event',
+          emailEnabled: true,
+          pushEnabled: true,
+          inAppEnabled: false,
         }),
         insertNotification: vi.fn(),
         listPreferences: vi.fn(),
         upsertPreference: vi.fn(),
       };
       const email = { dispatch: vi.fn().mockResolvedValue(true) };
-      const service = new NotificationService({ repo: repo as never, email: email as never, recipients });
+      const service = new NotificationService({
+        repo: repo as never,
+        email: email as never,
+        recipients,
+      });
 
       const result = await service.dispatch({
         userId: 7,
@@ -61,23 +72,36 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
       });
 
       expect(repo.insertNotification).not.toHaveBeenCalled();
-      expect(email.dispatch).toHaveBeenCalledWith('notification_generic', expect.any(String), expect.any(String), {
-        message: 'You are registered.',
-      });
+      expect(email.dispatch).toHaveBeenCalledWith(
+        'notification_generic',
+        expect.any(String),
+        expect.any(String),
+        {
+          message: 'You are registered.',
+        },
+      );
       expect(result).toEqual({ inApp: false, email: true });
     });
 
     it('skips email when email_enabled=false but still inserts the row', async () => {
       const repo = {
         getPreferences: vi.fn().mockResolvedValue({
-          userId: 7, type: 'event', emailEnabled: false, pushEnabled: true, inAppEnabled: true,
+          userId: 7,
+          type: 'event',
+          emailEnabled: false,
+          pushEnabled: true,
+          inAppEnabled: true,
         }),
         insertNotification: vi.fn().mockResolvedValue(42),
         listPreferences: vi.fn(),
         upsertPreference: vi.fn(),
       };
       const email = { dispatch: vi.fn() };
-      const service = new NotificationService({ repo: repo as never, email: email as never, recipients });
+      const service = new NotificationService({
+        repo: repo as never,
+        email: email as never,
+        recipients,
+      });
 
       const result = await service.dispatch({
         userId: 7,
@@ -86,7 +110,14 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
         message: 'Registered.',
       });
 
-      expect(repo.insertNotification).toHaveBeenCalledWith(7, 'event', 'Event', 'Registered.', null, null);
+      expect(repo.insertNotification).toHaveBeenCalledWith(
+        7,
+        'event',
+        'Event',
+        'Registered.',
+        null,
+        null,
+      );
       expect(email.dispatch).not.toHaveBeenCalled();
       expect(result).toEqual({ inApp: true, email: false });
     });
@@ -99,7 +130,11 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
         upsertPreference: vi.fn(),
       };
       const email = { dispatch: vi.fn().mockResolvedValue(true) };
-      const service = new NotificationService({ repo: repo as never, email: email as never, recipients });
+      const service = new NotificationService({
+        repo: repo as never,
+        email: email as never,
+        recipients,
+      });
 
       const result = await service.dispatch({
         userId: 7,
@@ -412,7 +447,11 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
       };
       const service = new LikeService({ repo: repo as never });
 
-      const result = await service.like(7, { targetType: 'comment', targetId: 9, likeType: 'like' });
+      const result = await service.like(7, {
+        targetType: 'comment',
+        targetId: 9,
+        likeType: 'like',
+      });
 
       expect(repo.insertLike).toHaveBeenCalledWith({
         userId: 7,
@@ -638,7 +677,7 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
       );
 
       expect(rendered.subject).toBe('Hi Alex');
-      expect(rendered.html).toBe('<p>Welcome</p>');
+      expect(rendered.html).toContain('<p>Welcome</p>');
       expect(rendered.text).toBe('Welcome');
     });
 
@@ -651,6 +690,101 @@ describe('unit tests: business rules (AC-01..AC-14)', () => {
 
       expect(rendered.subject).toBe('{{missing}}');
       expect(rendered.text).toBeNull();
+    });
+
+    it('wraps the body in the brand layout, once, and never wraps a full document', () => {
+      const wrapped = emailAdapter.render(
+        { subject: 'S', bodyHtml: '<p>Hi</p>', bodyText: null },
+        { appName: 'DevOpsMentOr' },
+      );
+      expect(wrapped.html.startsWith('<!doctype html>')).toBe(true);
+      expect(wrapped.html).toContain('bgcolor="#0c0c09"');
+      expect(wrapped.html).toContain('DevOpsMentOr');
+
+      const own = '<html><body>custom</body></html>';
+      expect(emailAdapter.render({ subject: 'S', bodyHtml: own, bodyText: null }, {}).html).toBe(
+        own,
+      );
+    });
+
+    it('escapes values in HTML but keeps subject and text raw; *Html values are trusted markup', () => {
+      const rendered = emailAdapter.render(
+        {
+          subject: '{{who}}',
+          bodyHtml: '<p>{{who}}</p>{{noteHtml}}',
+          bodyText: '{{who}}',
+        },
+        { who: 'A <b>&"x"', noteHtml: '<em>ok</em>' },
+      );
+      expect(rendered.subject).toBe('A <b>&"x"');
+      expect(rendered.text).toBe('A <b>&"x"');
+      expect(rendered.html).toContain('<p>A &lt;b&gt;&amp;&quot;x&quot;</p><em>ok</em>');
+      expect(rendered.html).not.toContain('<b>&"x"');
+    });
+  });
+
+  describe('EmailAdapter critical templates and catalog sync', () => {
+    function adapterWith(row: Record<string, unknown> | undefined) {
+      const inserted: unknown[] = [];
+      const upgraded: unknown[] = [];
+      const adapter = new EmailAdapter({
+        findTemplate: async () => row as never,
+        insertTemplate: async (r) => void inserted.push(r),
+        upgradeTemplate: async (k, patch) => void upgraded.push([k, patch]),
+      });
+      return { adapter, inserted, upgraded };
+    }
+
+    it('falls back to the built-in default when a critical template is missing or switched off', async () => {
+      const off = adapterWith({
+        templateKey: 'auth_password_reset',
+        name: 'x',
+        subject: 'custom',
+        bodyHtml: '<p>no code here</p>',
+        bodyText: null,
+        placeholders: [],
+        isActive: false,
+      });
+      const rendered = await off.adapter.renderByKey('auth_password_reset', { otpCode: '123456' });
+      expect(rendered.html).toContain('123456');
+
+      const missing = adapterWith(undefined);
+      const invite = await missing.adapter.renderByKey('invitation', {
+        inviteUrl: 'https://x.test/a?b=1&c=2',
+        headline: 'H',
+      });
+      expect(invite.html).toContain('https://x.test/a?b=1&amp;c=2');
+      expect(invite.text).toContain('https://x.test/a?b=1&c=2');
+    });
+
+    it('inserts missing catalog rows and upgrades only rows still equal to a shipped body', async () => {
+      const fresh = adapterWith(undefined);
+      const result = await fresh.adapter.syncDefaults();
+      expect(result.inserted).toBe(6);
+      expect(result.upgraded).toBe(0);
+
+      const legacy = adapterWith({
+        templateKey: 'x',
+        name: 'n',
+        subject: 's',
+        bodyHtml: '<p>Hi {{userName}},</p><p>{{message}}</p>',
+        bodyText: null,
+        placeholders: [],
+        isActive: true,
+      });
+      const up = await legacy.adapter.syncDefaults();
+      expect(up.upgraded).toBe(1);
+
+      const edited = adapterWith({
+        templateKey: 'x',
+        name: 'n',
+        subject: 's',
+        bodyHtml: '<p>An admin wrote this</p>',
+        bodyText: null,
+        placeholders: [],
+        isActive: true,
+      });
+      expect((await edited.adapter.syncDefaults()).upgraded).toBe(0);
     });
   });
 });

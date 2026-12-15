@@ -17,7 +17,11 @@ export class AnnouncementController {
   /** OPS-08: mark an announcement read (authenticated). */
   async markRead(req: Request, res: Response): Promise<Response> {
     await this.service.markRead(Number(req.params.id), Number(req.user?.sub));
-    return sendSuccess(res, { announcementId: Number(req.params.id), isRead: true }, 'Announcement marked as read.');
+    return sendSuccess(
+      res,
+      { announcementId: Number(req.params.id), isRead: true },
+      'Announcement marked as read.',
+    );
   }
 }
 

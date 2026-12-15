@@ -151,6 +151,15 @@ selfRoutes.post(
 );
 
 selfRoutes.post(
+  '/quiz-attempts/:attemptId/questions/:questionId/hint',
+  selfWrite,
+  rateLimit({ windowSeconds: 60, max: 30, scope: 'quiz-hint', keyBy: 'user', failClosed: true }),
+  validateRequest(attemptQuestionParamSchema, 'params'),
+  validateRequest(emptyBodySchema, 'body'),
+  asyncHandler((req, res) => quizAttemptController.hint(req, res)),
+);
+
+selfRoutes.post(
   '/quiz-attempts/:attemptId/complete',
   selfWrite,
   rateLimit({ windowSeconds: 60, max: 10, scope: 'quiz-complete', keyBy: 'user', failClosed: true }),

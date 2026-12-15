@@ -41,6 +41,15 @@ export interface LeaderboardRunResult {
 }
 
 /**
+ * Ranks for a score list sorted descending: users with 0 (or legacy negative)
+ * points are unranked (`null`), so they always list after every ranked user.
+ */
+export function rankScores(scores: readonly number[]): Array<number | null> {
+  const positive = competitionRanks(scores.filter((score) => score > 0));
+  return scores.map((score, index) => (score > 0 ? positive[index] : null));
+}
+
+/**
  * Standard competition ranking (SQL `RANK()`): equal scores share a rank
  * and the next rank skips (100, 90, 90, 80 -> 1, 2, 2, 4). `scores` MUST be
  * sorted descending.
@@ -128,7 +137,7 @@ export class LeaderboardComputationJob {
     }
 
     const ordered = await repo.listAllLeaderboardRows();
-    const globalRanks = competitionRanks(ordered.map((row) => row.totalPoints));
+    const globalRanks = rankScores(ordered.map((row) => row.totalPoints));
     const snapshotRows: Array<{ userId: number; totalPoints: number; globalRank: number | null }> = [];
     for (const [index, row] of ordered.entries()) {
       const rank = globalRanks[index];
@@ -146,7 +155,7 @@ export class LeaderboardComputationJob {
       byCountry.set(row.countryId, group);
     }
     for (const group of byCountry.values()) {
-      const ranks = competitionRanks(group.map((row) => row.totalPoints));
+      const ranks = rankScores(group.map((row) => row.totalPoints));
       for (const [index, row] of group.entries()) {
         if (row.countryRank !== ranks[index]) {
           await repo.setCountryRank(row.leaderboardId, ranks[index]);

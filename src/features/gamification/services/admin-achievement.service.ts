@@ -4,6 +4,7 @@ import type { AchievementRow, GamificationRepository } from '../repositories/gam
 import { gamificationRepository } from '../repositories/gamification.repository';
 
 export type AchievementTriggerType =
+  | 'lesson_completions'
   | 'lab_completions'
   | 'course_completions'
   | 'streak_days'
@@ -50,6 +51,7 @@ function toDto(achievement: AchievementRow): AchievementDto {
     description: achievement.description,
     pointsAwarded: achievement.pointsAwarded,
     triggerType: achievement.triggerType,
+    triggerValue: achievement.triggerValue,
     isActive: achievement.isActive,
     createdAt: achievement.createdAt.toISOString(),
   };

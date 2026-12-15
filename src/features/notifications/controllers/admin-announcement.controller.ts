@@ -51,15 +51,35 @@ export class AdminAnnouncementController {
       content: body.content,
       announcementType: body.announcementType,
       priority: body.priority,
-      expiresAt: body.expiresAt === undefined ? undefined : body.expiresAt === null ? null : new Date(body.expiresAt),
+      expiresAt:
+        body.expiresAt === undefined
+          ? undefined
+          : body.expiresAt === null
+            ? null
+            : new Date(body.expiresAt),
     });
     return sendSuccess(res, announcement, 'Announcement updated successfully.');
   }
 
   /** OPS-23: publish an announcement. */
   async publish(req: Request, res: Response): Promise<Response> {
-    const announcement = await this.service.publish(this.actor(req), Number(req.params.id));
+    const { sendEmail } = (req.body ?? {}) as { sendEmail?: boolean };
+    const announcement = await this.service.publish(this.actor(req), Number(req.params.id), {
+      sendEmail: sendEmail === true,
+    });
     return sendSuccess(res, announcement, 'Announcement published successfully.');
+  }
+
+  /** Pull a published announcement back to draft. */
+  async unpublish(req: Request, res: Response): Promise<Response> {
+    const announcement = await this.service.unpublish(this.actor(req), Number(req.params.id));
+    return sendSuccess(res, announcement, 'Announcement unpublished successfully.');
+  }
+
+  /** Delete an announcement. */
+  async remove(req: Request, res: Response): Promise<Response> {
+    await this.service.remove(this.actor(req), Number(req.params.id));
+    return sendSuccess(res, null, 'Announcement deleted successfully.');
   }
 
   /** Admin list surface (drafts + published + expired). */

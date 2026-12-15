@@ -197,7 +197,7 @@ interface SeedCourse {
 
 /** Lab difficulty names used by the seed -> `difficulty_levels.name`. */
 const LAB_DIFFICULTY_ALIASES: Record<string, string> = { Easy: 'Beginner', Medium: 'Intermediate', Hard: 'Advanced' };
-const IMAGE_NAMES = ['base', 'python', 'build', 'cloud', 'docker', 'k8s', 'ansible', 'jenkins', 'monitoring'];
+const IMAGE_NAMES = ['base', 'python', 'build', 'cloud', 'docker', 'k8s', 'ansible', 'jenkins', 'monitoring', 'terraform'];
 
 function readJson(path: string, where: string): unknown | null {
   try {

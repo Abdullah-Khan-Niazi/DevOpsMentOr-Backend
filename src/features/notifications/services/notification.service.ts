@@ -21,6 +21,21 @@ async function getRecipient(userId: number): Promise<{ email: string; fullName: 
   return { email: row.email, fullName: row.fullName ?? row.email };
 }
 
+/** Every notification type a user can configure (mirrors the `type` enum of the preferences payload). */
+export const NOTIFICATION_PREFERENCE_TYPES = [
+  'system',
+  'achievement',
+  'badge',
+  'mention',
+  'comment',
+  'like',
+  'follow',
+  'team_invite',
+  'ctf',
+  'event',
+  'security',
+] as const;
+
 /**
  * F8 §08 notification engine.
  *
@@ -67,7 +82,9 @@ export class NotificationService {
    * §02 dispatch contract. Returns whether an in-app row was inserted and
    * whether an email was dispatched (both channels are independent).
    */
-  async dispatch(payload: NotificationDispatchPayload): Promise<{ inApp: boolean; email: boolean }> {
+  async dispatch(
+    payload: NotificationDispatchPayload,
+  ): Promise<{ inApp: boolean; email: boolean }> {
     const preference = await this.deps.repo.getPreferences(payload.userId, payload.type);
     const inAppEnabled = preference?.inAppEnabled ?? true;
     const emailEnabled = preference?.emailEnabled ?? true;
@@ -89,9 +106,14 @@ export class NotificationService {
     if (emailEnabled) {
       const recipient = await this.getRecipientForDispatch(payload.userId);
       if (recipient) {
-        email = await this.deps.email.dispatch('notification_generic', recipient.email, recipient.fullName, {
-          message: payload.message,
-        });
+        email = await this.deps.email.dispatch(
+          'notification_generic',
+          recipient.email,
+          recipient.fullName,
+          {
+            message: payload.message,
+          },
+        );
       }
     }
 
@@ -147,16 +169,29 @@ export class NotificationService {
     return (await this.deps.repo.dismiss(userId, notificationId)) > 0;
   }
 
-  /** OPS-05: list the user's preference rows (defaults surfaced for missing types). */
+  /**
+   * OPS-05: one preference row per notification type. Types the user never configured
+   * surface the dispatch default (all channels enabled), so the settings panel is never empty.
+   */
   async getPreferences(userId: number): Promise<unknown[]> {
-    const rows = await this.deps.repo.listPreferences(userId);
-    return rows.map((row) => ({
-      userId: row.userId,
-      type: row.type,
-      emailEnabled: row.emailEnabled,
-      pushEnabled: row.pushEnabled,
-      inAppEnabled: row.inAppEnabled,
-    }));
+    const stored = new Map(
+      (await this.deps.repo.listPreferences(userId)).map((row) => [row.type, row]),
+    );
+    const known = new Set<string>(NOTIFICATION_PREFERENCE_TYPES);
+    const types = [
+      ...NOTIFICATION_PREFERENCE_TYPES,
+      ...[...stored.keys()].filter((type) => !known.has(type)),
+    ];
+    return types.map((type) => {
+      const row = stored.get(type);
+      return {
+        userId,
+        type,
+        emailEnabled: row?.emailEnabled ?? true,
+        pushEnabled: row?.pushEnabled ?? true,
+        inAppEnabled: row?.inAppEnabled ?? true,
+      };
+    });
   }
 
   /** OPS-06: upsert a channel preference for one notification type. */
@@ -170,7 +205,9 @@ export class NotificationService {
     await this.deps.repo.upsertPreference(userId, type, emailEnabled, pushEnabled, inAppEnabled);
   }
 
-  private async getRecipientForDispatch(userId: number): Promise<{ email: string; fullName: string } | null> {
+  private async getRecipientForDispatch(
+    userId: number,
+  ): Promise<{ email: string; fullName: string } | null> {
     return this.deps.recipients.getRecipient(userId);
   }
 }

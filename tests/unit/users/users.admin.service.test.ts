@@ -249,6 +249,9 @@ describe('AdminSettingsService', () => {
 });
 
 describe('AdminDashboardService', () => {
+  const obsStub = {
+    getObservability: vi.fn(async () => ({ requests: { total: 0, errorRate: 0, p50Ms: 0 } })),
+  };
   let repo: { getKpis: ReturnType<typeof vi.fn>; getRecentAuditLogs: ReturnType<typeof vi.fn> };
 
   beforeEach(() => {
@@ -268,7 +271,7 @@ describe('AdminDashboardService', () => {
         recentAuditLogs: [],
       }),
     );
-    const service = new AdminDashboardService(repo as never);
+    const service = new AdminDashboardService(repo as never, obsStub as never);
     const result = await service.getKPIs();
 
     expect(result.kpis.totalLearners).toBe(999);
@@ -276,7 +279,7 @@ describe('AdminDashboardService', () => {
   });
 
   it('computes KPIs from the DB and writes the cache', async () => {
-    const service = new AdminDashboardService(repo as never);
+    const service = new AdminDashboardService(repo as never, obsStub as never);
     const result = await service.getKPIs();
 
     expect(repo.getKpis).toHaveBeenCalled();

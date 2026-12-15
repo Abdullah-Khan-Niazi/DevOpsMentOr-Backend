@@ -43,7 +43,7 @@ function spec(steps: unknown[], overrides: Record<string, unknown> = {}): Record
   return { version: 3, mode: 'guided', scenario: {}, tasks: [task(steps)], ...overrides };
 }
 
-const stepsOf = (parsed: { tasks: Array<{ steps: unknown[] }> }) => parsed.tasks[0].steps as Array<Record<string, any>>;
+const stepsOf = (parsed: { tasks: Array<{ steps: unknown[] }> }) => parsed.tasks[0].steps as Array<Record<string, unknown>>;
 
 function issuesOf(result: { success: boolean; error?: { issues: Array<{ path: (string | number)[]; message: string }> } }) {
   return (result.error?.issues ?? []).map((issue) => `${issue.path.join('.')}: ${issue.message}`);
@@ -372,6 +372,87 @@ describe('gamification values on lab steps and spec', () => {
 
   it('rejects the retired generic "penalty" key (strict)', () => {
     expect(labStepSchema.safeParse(taskStep({ penalty: 3 })).success).toBe(false);
+  });
+});
+
+describe('surface (environment view)', () => {
+  it('is optional and absent specs stay terminal first', () => {
+    const parsed = labSpecV3Schema.parse(spec([taskStep()]));
+    expect(parsed).not.toHaveProperty('surface');
+  });
+
+  it('accepts a service-first view with a port and defaults primary to terminal', () => {
+    expect(labSpecV3Schema.parse(spec([taskStep()], { surface: { primary: 'service', servicePort: 8080 } })).surface).toEqual({
+      primary: 'service',
+      servicePort: 8080,
+    });
+    expect(labSpecV3Schema.parse(spec([taskStep()], { surface: {} })).surface).toEqual({ primary: 'terminal' });
+  });
+
+  it('rejects a service-first view without a port, a bad port and unknown keys', () => {
+    expect(
+      issuesOf(labSpecV3Schema.safeParse(spec([taskStep()], { surface: { primary: 'service' } })) as never),
+    ).toEqual(['surface.servicePort: Choose the web service port that opens first.']);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { surface: { primary: 'service', servicePort: 70000 } })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { surface: { primary: 'tab' } })).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep()], { surface: { primary: 'terminal', extra: 1 } })).success).toBe(false);
+  });
+
+  it('warns when the port is not exposed by the image, and only when ports are known', () => {
+    const parsed = labSpecV3Schema.parse(spec([taskStep()], { surface: { primary: 'service', servicePort: 8080 } })) as LabSpecV3;
+    expect(lintLabSpec(parsed)).toEqual([]);
+    expect(lintLabSpec(parsed, [8080])).toEqual([]);
+    expect(lintLabSpec(parsed, [3000])).toEqual([
+      'Environment view port 8080 is not an exposed port of the lab image',
+    ]);
+  });
+
+  it('round-trips through parseLabSpec', () => {
+    const parsed = parseLabSpec(spec([taskStep()], { surface: { primary: 'service', servicePort: 9090 } }));
+    expect(parsed.kind).toBe('v3');
+    if (parsed.kind === 'v3') expect(parsed.spec.surface).toEqual({ primary: 'service', servicePort: 9090 });
+  });
+});
+
+describe('step surface (per-step view)', () => {
+  it('is optional: absent steps stay terminal', () => {
+    expect(stepsOf(labSpecV3Schema.parse(spec([taskStep()])))[0]).not.toHaveProperty('surface');
+  });
+
+  it('accepts terminal, gui and both with a step port or the lab view port', () => {
+    const byStep = labSpecV3Schema.parse(
+      spec([taskStep({ surface: 'gui', servicePort: 8080 }), taskStep({ id: 's2', surface: 'terminal' })]),
+    );
+    expect(stepsOf(byStep)[0]).toMatchObject({ surface: 'gui', servicePort: 8080 });
+    const byLab = labSpecV3Schema.safeParse(
+      spec([taskStep({ surface: 'both' })], { surface: { primary: 'service', servicePort: 8080 } }),
+    );
+    expect(byLab.success).toBe(true);
+  });
+
+  it('requires a port for gui and both steps, but not for terminal steps', () => {
+    expect(issuesOf(labSpecV3Schema.safeParse(spec([taskStep({ surface: 'gui' })])) as never)).toEqual([
+      'tasks.0.steps.0.servicePort: Web UI steps need a service port: set one on the step or on the lab environment view.',
+    ]);
+    expect(labSpecV3Schema.safeParse(spec([taskStep({ surface: 'both' })])).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep({ surface: 'terminal' })])).success).toBe(true);
+  });
+
+  it('rejects an unknown surface and a bad port', () => {
+    expect(labSpecV3Schema.safeParse(spec([taskStep({ surface: 'browser' })])).success).toBe(false);
+    expect(labSpecV3Schema.safeParse(spec([taskStep({ surface: 'gui', servicePort: 0 })])).success).toBe(false);
+  });
+
+  it('warns when the step port is not exposed by the image', () => {
+    const parsed = labSpecV3Schema.parse(spec([taskStep({ surface: 'gui', servicePort: 9000 })])) as LabSpecV3;
+    expect(lintLabSpec(parsed, [8080])).toEqual(['Step step_1 web UI port 9000 is not an exposed port of the lab image']);
+    expect(lintLabSpec(parsed, [9000])).toEqual([]);
+  });
+
+  it('round-trips through parseLabSpec', () => {
+    const parsed = parseLabSpec(spec([taskStep({ surface: 'both', servicePort: 8080 })]));
+    expect(parsed.kind).toBe('v3');
+    if (parsed.kind === 'v3') expect(parsed.spec.steps[0]).toMatchObject({ surface: 'both', servicePort: 8080 });
   });
 });
 

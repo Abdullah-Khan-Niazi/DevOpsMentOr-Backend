@@ -129,17 +129,38 @@ describe('AwardService', () => {
     expect(rows.map((row) => row.pointsBalanceAfter)).toEqual([25, 20, 18]);
   });
 
-  it('lets the balance go negative (no clamp)', async () => {
-    const { service } = createHarness();
-    const result = await service.applyLocked({
+  it('floors the balance at 0 and records the effective change', async () => {
+    const { service, rows } = createHarness();
+    const penalty = (n: number, points: number) => ({
       userId: 2,
-      key: awardKeys.labHint(4, 's1', 'h1'),
-      points: -5,
-      sourceType: 'penalty',
+      key: awardKeys.labHint(4, 's1', `h${n}`),
+      points,
+      sourceType: 'penalty' as const,
       sourceId: 4,
       label: 'Hint revealed',
     });
-    expect(result).toMatchObject({ applied: true, balance: -5 });
+    await service.applyLocked({ ...labStep(2, 3) });
+    const first = await service.applyLocked(penalty(1, -5));
+    const second = await service.applyLocked(penalty(2, -5));
+    expect(first).toMatchObject({ applied: true, pointsChange: -3, balance: 0 });
+    expect(second).toMatchObject({ applied: true, pointsChange: 0, balance: 0 });
+    expect(rows.map((row) => row.pointsBalanceAfter)).toEqual([3, 0, 0]);
+    expect(rows.map((row) => row.pointsChange)).toEqual([3, -3, 0]);
+  });
+
+  it('treats a legacy negative balance as 0 for the next award', async () => {
+    const { service, rows } = createHarness({ users: [3] });
+    rows.push({
+      historyId: 1,
+      userId: 3,
+      pointsChange: -2,
+      pointsBalanceAfter: -8,
+      sourceType: 'penalty',
+      sourceId: 1,
+      description: '[k:quiz_wrong:1:1] legacy',
+    });
+    const result = await service.applyLocked(labStep(3, 10));
+    expect(result).toMatchObject({ applied: true, pointsChange: 10, balance: 10 });
   });
 
   it('writes no row for zero points', async () => {

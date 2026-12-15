@@ -139,6 +139,10 @@ export const labStepSchema = z
     hints: z.array(labHintSchema).max(5).default([]),
     points: z.number().int().min(0).max(1000),
     hintCost: gamificationValueSchema(1000).default(CONTENT_DEFAULTS.labHintCost),
+    /** What the learner works in while on this step; absent = `terminal`. */
+    surface: z.enum(['terminal', 'gui', 'both']).optional(),
+    /** Web service port of a `gui`/`both` step; absent = the lab-level `surface.servicePort`. */
+    servicePort: z.number().int().min(1).max(65535).optional(),
     // Penalties default per kind (question 2 / 5, task 0): see the transform below.
     wrongPenalty: gamificationValueSchema(1000).optional(),
     guessPenalty: gamificationValueSchema(1000).optional(),
@@ -182,6 +186,28 @@ export const labTaskSchema = z
   })
   .strict();
 
+/**
+ * Which view of the lab environment opens first. Absent = terminal first. `service` opens the
+ * web UI on `servicePort` (served from the same container) once it is listening, with the
+ * terminal as the secondary "Shell" tab. Whether the port belongs to the lab's image is checked
+ * as a lint warning on save (the validator itself is image agnostic).
+ */
+export const labSurfaceSchema = z
+  .object({
+    primary: z.enum(['terminal', 'service']).default('terminal'),
+    servicePort: z.number().int().min(1).max(65535).optional(),
+  })
+  .strict()
+  .superRefine((surface, ctx) => {
+    if (surface.primary === 'service' && surface.servicePort === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['servicePort'],
+        message: 'Choose the web service port that opens first.',
+      });
+    }
+  });
+
 export const labSpecV3Schema = z
   .object({
     version: z.literal(3),
@@ -194,6 +220,7 @@ export const labSpecV3Schema = z
       })
       .strict(),
     completionBonus: z.number().int().min(0).max(10000).default(CONTENT_DEFAULTS.labCompletionBonus),
+    surface: labSurfaceSchema.optional(),
     tasks: z.array(labTaskSchema).min(1).max(MAX_TASKS),
   })
   .strict()
@@ -213,6 +240,18 @@ export const labSpecV3Schema = z
         message: `A lab can have at most ${MAX_STEPS_PER_LAB} steps in total.`,
       });
     }
+    spec.tasks.forEach((task, taskIndex) =>
+      task.steps.forEach((step, stepIndex) => {
+        const needsPort = step.surface === 'gui' || step.surface === 'both';
+        if (needsPort && step.servicePort === undefined && spec.surface?.servicePort === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['tasks', taskIndex, 'steps', stepIndex, 'servicePort'],
+            message: 'Web UI steps need a service port: set one on the step or on the lab environment view.',
+          });
+        }
+      }),
+    );
     if (spec.scenario.verifyBrokenFirst && spec.mode !== 'break_fix') {
       ctx.addIssue({
         code: 'custom',
@@ -251,6 +290,7 @@ export function toStoredSpec(spec: LabSpec): LabSpecV3 {
     mode: spec.mode,
     scenario: spec.scenario,
     completionBonus: spec.completionBonus,
+    ...(spec.surface ? { surface: spec.surface } : {}),
     tasks: spec.tasks,
   };
 }
@@ -321,10 +361,17 @@ export function isLabReady(input: {
  * Non-blocking authoring warnings returned by admin validate/save. The spec
  * is valid either way; these flag likely mistakes.
  */
-export function lintLabSpec(spec: LabSpecV3): string[] {
+export function lintLabSpec(spec: LabSpecV3, imagePorts?: ReadonlyArray<number>): string[] {
   const warnings: string[] = [];
+  const servicePort = spec.surface?.servicePort;
+  if (servicePort !== undefined && imagePorts && !imagePorts.includes(servicePort)) {
+    warnings.push(`Environment view port ${servicePort} is not an exposed port of the lab image`);
+  }
   const steps = flattenSteps(spec);
   for (const step of steps) {
+    if (step.servicePort !== undefined && imagePorts && !imagePorts.includes(step.servicePort)) {
+      warnings.push(`Step ${step.id} web UI port ${step.servicePort} is not an exposed port of the lab image`);
+    }
     if (step.hints.length === 0) {
       warnings.push(`Step ${step.id} has no hints`);
     }

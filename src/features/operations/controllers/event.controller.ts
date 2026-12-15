@@ -33,7 +33,9 @@ export class EventController {
     return sendSuccess(
       res,
       result,
-      result.status === 'waitlisted' ? 'You have been waitlisted for this event.' : 'Registration confirmed.',
+      result.status === 'waitlisted'
+        ? 'You have been waitlisted for this event.'
+        : 'Registration confirmed.',
       201,
     );
   }

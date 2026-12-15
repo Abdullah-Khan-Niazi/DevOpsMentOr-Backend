@@ -1647,6 +1647,44 @@ export const subscriptions = mysqlTable(
   (table) => [index('idx_sub_user').on(table.userId), index('idx_sub_active').on(table.isActive)],
 );
 
+/**
+ * `plans` — Configurable plan catalog: one row per tier (`plan_type` is unique and uses the same
+ * ENUM as `subscriptions.plan_type`). It holds everything the platform reads about a tier: display
+ * copy, monthly and annual price, org seat allowance, lab lifetime, the entitlement flags and the
+ * Stripe price ids. Platform admins edit rows (audited); rows are never deleted, a tier is hidden
+ * (`is_public`) or switched off (`is_active`) instead. The `free` tier is the platform default and
+ * stays active. Changing a price affects new checkouts only: existing subscriptions are owned by Stripe.
+ */
+export const plans = mysqlTable(
+  'plans',
+  {
+    planId: int('plan_id').autoincrement().primaryKey(),
+    planType: mysqlEnum('plan_type', ['free', 'premium', 'enterprise', 'student']).notNull(),
+    displayName: varchar('display_name', { length: 100 }).notNull(),
+    description: varchar('description', { length: 255 }),
+    monthlyPriceUsd: decimal('monthly_price_usd', { precision: 10, scale: 2 }).notNull().default('0.00'),
+    annualPriceUsd: decimal('annual_price_usd', { precision: 10, scale: 2 }).notNull().default('0.00'),
+    seatLimit: int('seat_limit').notNull().default(0),
+    labTtlHours: int('lab_ttl_hours').notNull().default(2),
+    premiumLabsAccess: boolean('premium_labs_access').notNull().default(false),
+    premiumCoursesAccess: boolean('premium_courses_access').notNull().default(false),
+    labExtensionAllowed: boolean('lab_extension_allowed').notNull().default(false),
+    aiMentorAccess: boolean('ai_mentor_access').notNull().default(true),
+    certificatesIncluded: boolean('certificates_included').notNull().default(false),
+    downloadableResources: boolean('downloadable_resources').notNull().default(false),
+    prioritySupport: boolean('priority_support').notNull().default(false),
+    stripePriceIdMonthly: varchar('stripe_price_id_monthly', { length: 255 }),
+    stripePriceIdAnnual: varchar('stripe_price_id_annual', { length: 255 }),
+    isActive: boolean('is_active').notNull().default(true),
+    isPublic: boolean('is_public').notNull().default(true),
+    sortOrder: int('sort_order').notNull().default(0),
+    updatedBy: int('updated_by').references(() => users.userId, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow().onUpdateNow(),
+  },
+  (table) => [uniqueIndex('uq_plans_type').on(table.planType), index('idx_plans_sort').on(table.sortOrder)],
+);
+
 export const subscriptionsRelations = relations(subscriptions, ({ one, many }) => ({
   user: one(users, { fields: [subscriptions.userId], references: [users.userId] }),
   organization: one(organizations, {

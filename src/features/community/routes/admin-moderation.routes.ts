@@ -1,16 +1,13 @@
 import { Router } from 'express';
 import { PERMISSIONS } from '../../../shared/constants';
-import {
-  authenticate,
-  authorizePermissions,
-  validateRequest,
-} from '../../../shared/middleware';
+import { authenticate, authorizePermissions, validateRequest } from '../../../shared/middleware';
 import { asyncHandler } from '../../../shared/utils';
 import { adminModerationController } from '../controllers/admin-moderation.controller';
 import {
   adminCommentIdParamSchema,
   adminCommentsQuerySchema,
   adminReportIdParamSchema,
+  adminResolveReportSchema,
   adminReportsQuerySchema,
   adminReviewIdParamSchema,
   adminReviewsQuerySchema,
@@ -85,7 +82,16 @@ adminModerationRouter.patch(
   '/reports/:id/resolve',
   authorizePermissions(PERMISSIONS.PLATFORM_CONTENT_MODERATE),
   validateRequest(adminReportIdParamSchema, 'params'),
+  validateRequest(adminResolveReportSchema),
   asyncHandler((req, res) => adminModerationController.resolveReport(req, res)),
+);
+
+/** PATCH /api/admin/reports/:id/review: claim a pending report */
+adminModerationRouter.patch(
+  '/reports/:id/review',
+  authorizePermissions(PERMISSIONS.PLATFORM_CONTENT_MODERATE),
+  validateRequest(adminReportIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminModerationController.startReview(req, res)),
 );
 
 /** OPS-34: PATCH /api/admin/reports/:id/dismiss */

@@ -46,6 +46,12 @@ export class AdminCouponController {
     const coupon = await adminCouponService.update(Number(req.params.id), actorFrom(req), body);
     return sendSuccess(res, coupon, 'Coupon updated successfully.');
   }
+
+  /** Delete a coupon that was never redeemed. */
+  async remove(req: Request, res: Response): Promise<Response> {
+    await adminCouponService.remove(Number(req.params.id), actorFrom(req));
+    return sendSuccess(res, null, 'Coupon deleted successfully.');
+  }
 }
 
 export const adminCouponController = new AdminCouponController();

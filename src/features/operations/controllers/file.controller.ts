@@ -124,9 +124,7 @@ export async function listFiles(req: Request, res: Response): Promise<Response> 
 
 /** OPS-20: GET /api/files/:fileId/download (signed URL for non-public files). */
 export async function getDownloadUrl(req: Request, res: Response): Promise<Response> {
-  const isAdmin = Array.isArray(req.user?.roles)
-    ? req.user!.roles.includes('admin')
-    : false;
+  const isAdmin = Array.isArray(req.user?.roles) ? req.user!.roles.includes('admin') : false;
   const result = await fileService.getDownloadUrl(
     Number(req.user?.sub),
     Number(req.params.fileId),

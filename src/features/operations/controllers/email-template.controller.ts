@@ -38,9 +38,20 @@ export class EmailTemplateController {
     return sendSuccess(res, template, 'Email template updated successfully.');
   }
 
+  /** Test send: the rendered sample goes to the acting admin's own address. */
+  async testSend(req: Request, res: Response): Promise<Response> {
+    const result = await this.service.testSend(this.actor(req), Number(req.params.id));
+    return sendSuccess(res, result, 'Test email sent.');
+  }
+
   /** OPS-37: preview a template with sample values. */
   async preview(req: Request, res: Response): Promise<Response> {
-    const preview = await this.service.preview(Number(req.params.id));
+    const draft = (req.body ?? {}) as {
+      subject?: string;
+      bodyHtml?: string;
+      bodyText?: string | null;
+    };
+    const preview = await this.service.preview(Number(req.params.id), draft);
     return sendSuccess(res, preview, 'Email template preview generated.');
   }
 }

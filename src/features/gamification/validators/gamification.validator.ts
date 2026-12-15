@@ -62,7 +62,7 @@ export const createBadgeSchema = z
     description: z.string().max(1000).optional(),
     badgeType: z.enum(['bronze', 'silver', 'gold', 'platinum', 'diamond', 'special']),
     iconUrl: z.string().url().optional(),
-    pointsRequired: z.number().int().min(0).default(0),
+    pointsRequired: z.number().int().min(0).max(10_000_000).default(0),
     criteria: z
       .object({
         triggerType: z.enum([
@@ -87,7 +87,7 @@ export const updateBadgeSchema = z
     description: z.string().max(1000).nullable().optional(),
     badgeType: z.enum(['bronze', 'silver', 'gold', 'platinum', 'diamond', 'special']).optional(),
     iconUrl: z.string().url().nullable().optional(),
-    pointsRequired: z.number().int().min(0).optional(),
+    pointsRequired: z.number().int().min(0).max(10_000_000).optional(),
     criteria: z
       .object({
         triggerType: z.enum([
@@ -107,6 +107,7 @@ export const updateBadgeSchema = z
 
 /** Trigger types the achievement evaluator understands (contracts 5.3, C3). */
 const ACHIEVEMENT_TRIGGER_TYPES = [
+  'lesson_completions',
   'lab_completions',
   'course_completions',
   'streak_days',
@@ -123,7 +124,7 @@ export const createAchievementSchema = z
   .object({
     name: z.string().min(3).max(100),
     description: z.string().max(1000).optional(),
-    pointsAwarded: z.number().int().min(0).default(0),
+    pointsAwarded: z.number().int().min(0).max(100_000).default(0),
     triggerType: z.enum(ACHIEVEMENT_TRIGGER_TYPES),
     triggerValue: z.record(z.unknown()),
     isActive: z.boolean().default(true),
@@ -135,7 +136,7 @@ export const updateAchievementSchema = z
   .object({
     name: z.string().min(3).max(100).optional(),
     description: z.string().max(1000).nullable().optional(),
-    pointsAwarded: z.number().int().min(0).optional(),
+    pointsAwarded: z.number().int().min(0).max(100_000).optional(),
     triggerType: z.enum(ACHIEVEMENT_TRIGGER_TYPES).optional(),
     triggerValue: z.record(z.unknown()).nullable().optional(),
     isActive: z.boolean().optional(),
@@ -194,7 +195,12 @@ export const updateSeasonSchema = z
 export const pointsAdjustSchema = z
   .object({
     targetUserId: z.number().int().positive(),
-    pointsChange: z.number().int().refine((value) => value !== 0, 'pointsChange must be non-zero'),
+    pointsChange: z
+      .number()
+      .int()
+      .min(-1_000_000, 'pointsChange must be at least -1,000,000.')
+      .max(1_000_000, 'pointsChange must be at most 1,000,000.')
+      .refine((value) => value !== 0, 'pointsChange must be non-zero'),
     description: z.string().min(5).max(500),
   })
   .strip();

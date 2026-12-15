@@ -59,6 +59,17 @@ export class QuizAttemptController {
     return sendSuccess(res, { result }, 'Answer recorded.');
   }
 
+  /** `POST /progress/quiz-attempts/:attemptId/questions/:questionId/hint` */
+  async hint(req: Request, res: Response): Promise<Response> {
+    const hint = await quizAttemptService.revealHint(
+      userId(req),
+      Number(req.params.attemptId),
+      Number(req.params.questionId),
+      roles(req),
+    );
+    return sendSuccess(res, { hint }, 'Hint revealed.');
+  }
+
   /** `POST /progress/quiz-attempts/:attemptId/complete` */
   async complete(req: Request, res: Response): Promise<Response> {
     const result = await quizAttemptService.complete(userId(req), Number(req.params.attemptId), roles(req));

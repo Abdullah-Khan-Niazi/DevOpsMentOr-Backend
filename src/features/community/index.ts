@@ -1,5 +1,6 @@
 export { communityRouter } from './routes/community.routes';
 export { adminModerationRouter } from './routes/admin-moderation.routes';
+export { orgModerationRouter } from './routes/org-moderation.routes';
 export { reviewService } from './services/review.service';
 export { commentService } from './services/comment.service';
 export { likeService } from './services/like.service';

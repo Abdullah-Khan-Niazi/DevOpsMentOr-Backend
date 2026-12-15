@@ -3,8 +3,8 @@ import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
 import { cacheKeys, redisClient } from '../../../app/cache/redis';
 import { db, userRoles, users, roles } from '../../../app/database';
-import { ROLES } from '../../../shared/constants';
-import { BadRequestError, ConflictError } from '../../../shared/errors';
+import { HTTP_STATUS, ROLES } from '../../../shared/constants';
+import { AppError, BadRequestError, ConflictError } from '../../../shared/errors';
 import { logger } from '../../../shared/logger';
 import { env } from '../../../app/config/env';
 import { emailService, passwordService } from '../../../shared/services';
@@ -45,7 +45,9 @@ export class AdminInviteService {
     this.ttlSeconds = env.INVITE_TTL_HOURS * 60 * 60;
   }
 
-  async sendInvite(input: AdminInviteDto): Promise<void> {
+  async sendInvite(rawInput: AdminInviteDto): Promise<void> {
+    // Addresses are compared case-insensitively everywhere else; store one canonical form.
+    const input = { ...rawInput, email: rawInput.email.trim().toLowerCase() };
     const existing = await this.findExistingAdminByEmail(input.email);
 
     if (existing) {
@@ -58,20 +60,63 @@ export class AdminInviteService {
     }
 
     const token = randomUUID();
+    const expiresAt = new Date(Date.now() + this.ttlSeconds * 1000);
     const payload = JSON.stringify({
       // Purpose marker: the accept handler refuses anything that is not an
       // explicit platform-admin invitation.
       purpose: 'platform_admin' as const,
       email: input.email,
       fullName: input.fullName,
-      expiresAt: new Date(Date.now() + this.ttlSeconds * 1000).toISOString(),
+      expiresAt: expiresAt.toISOString(),
     });
 
     await redisClient.set(cacheKeys.adminInvite(token), payload, 'EX', this.ttlSeconds);
 
     const inviteUrl = `${env.FRONTEND_URL}/admin/accept-invite?token=${token}&email=${encodeURIComponent(input.email)}`;
-    await emailService.sendInvitationEmail(input.email, inviteUrl);
+    try {
+      await emailService.sendInvitationEmail(input.email, inviteUrl, undefined, {
+        inviterName: 'A platform administrator',
+        roleLabel: 'a platform administrator',
+        expiresAt,
+      });
+    } catch (err) {
+      // Without a delivered email the token is unreachable: do not leave a pending
+      // invitation that blocks the next attempt with "already exists".
+      await redisClient.del(cacheKeys.adminInvite(token)).catch(() => undefined);
+      logger.warn({ err, email: input.email }, 'Platform admin invitation email not delivered');
+      throw new AppError(
+        'The invitation email could not be delivered right now. Nothing was created; try again in a minute.',
+        HTTP_STATUS.SERVICE_UNAVAILABLE,
+      );
+    }
     logger.info({ email: input.email }, 'Platform admin invitation sent');
+  }
+
+  /** Public check used by the accept page before it asks for a password. */
+  async previewInvite(token: string): Promise<{
+    email: string;
+    fullName: string;
+    expiresAt: string;
+    accountExists: boolean;
+  }> {
+    const raw = token.length >= 16 && token.length <= 256
+      ? await redisClient.get(cacheKeys.adminInvite(token))
+      : null;
+    const parsed = raw ? platformAdminInvitePayloadSchema.safeParse(safeJsonParse(raw)) : null;
+    if (!parsed || !parsed.success || new Date(parsed.data.expiresAt).getTime() <= Date.now()) {
+      throw new BadRequestError(
+        'This invitation is invalid, expired or already used. Ask the administrator who invited you to send a new one.',
+      );
+    }
+    const existing = await db.query.users.findFirst({
+      where: eq(users.email, parsed.data.email.trim().toLowerCase()),
+    });
+    return {
+      email: parsed.data.email,
+      fullName: parsed.data.fullName,
+      expiresAt: parsed.data.expiresAt,
+      accountExists: Boolean(existing),
+    };
   }
 
   async acceptInvite(input: AcceptAdminInviteDto): Promise<void> {
@@ -91,7 +136,8 @@ export class AdminInviteService {
 
     const invite = parsed.data;
 
-    if (invite.email !== input.email) {
+    const email = input.email.trim().toLowerCase();
+    if (invite.email.trim().toLowerCase() !== email) {
       throw new BadRequestError('The invitation does not match this email address.');
     }
 
@@ -108,29 +154,48 @@ export class AdminInviteService {
       throw new Error('platform_admin role is not seeded.');
     }
 
-    const passwordHash = await passwordService.hash(input.password);
-    const salt = randomBytes(16).toString('hex');
-
-    await db.transaction(async (tx) => {
-      const inserted = await tx.insert(users).values({
-        username: input.username,
-        email: input.email,
-        passwordHash,
-        salt,
-        fullName: input.fullName,
-        isVerified: true,
-        isActive: true,
-        isBanned: false,
-        deletedAt: null,
-      });
-
-      const userId = inserted[0]?.insertId;
-      if (!userId) {
-        throw new Error('Failed to create invited admin user.');
+    const existingUser = await db.query.users.findFirst({ where: eq(users.email, email) });
+    if (existingUser) {
+      // The address already has an account: it keeps its own identity and password, and the
+      // invitation only adds the platform-admin role. The current password proves ownership.
+      const passwordOk =
+        existingUser.passwordHash !== '' &&
+        (await passwordService.compare(input.password, existingUser.passwordHash));
+      if (!passwordOk) {
+        throw new BadRequestError(
+          'An account with this email already exists. Enter that account\'s current password to accept the invitation.',
+        );
       }
+      await db
+        .insert(userRoles)
+        .values({ userId: existingUser.userId, roleId: role.roleId })
+        .onDuplicateKeyUpdate({ set: { roleId: role.roleId } });
+    } else {
+      const passwordHash = await passwordService.hash(input.password);
+      const salt = randomBytes(16).toString('hex');
 
-      await tx.insert(userRoles).values({ userId, roleId: role.roleId });
-    });
+      await db.transaction(async (tx) => {
+        const inserted = await tx.insert(users).values({
+          username: input.username,
+          email,
+          passwordHash,
+          salt,
+          // The name the inviting admin typed is authoritative; the form never asks again.
+          fullName: invite.fullName,
+          isVerified: true,
+          isActive: true,
+          isBanned: false,
+          deletedAt: null,
+        });
+
+        const userId = inserted[0]?.insertId;
+        if (!userId) {
+          throw new Error('Failed to create invited admin user.');
+        }
+
+        await tx.insert(userRoles).values({ userId, roleId: role.roleId });
+      });
+    }
 
     await redisClient.del(cacheKeys.adminInvite(input.token));
     logger.info({ email: input.email }, 'Platform admin invitation accepted');

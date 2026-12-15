@@ -2,8 +2,16 @@ import { cacheKeys, redisClient } from '../../../app/cache/redis';
 import type { AdminDashboardDto } from '../dto/admin.dto';
 import type { IAdminDashboardRepository } from '../repositories/admin-dashboard.repository';
 import { adminDashboardRepository } from '../repositories/admin-dashboard.repository';
+import { observabilityService } from '../../analytics/services/observability.service';
+import { logger } from '../../../shared/logger';
+import { applyMeasuredRequestHealth } from '../repositories/admin-dashboard.metrics';
+import type { RequestMetricsDto } from '../../analytics/dto/observability.dto';
 
 const KPI_CACHE_TTL_SECONDS = 5 * 60;
+
+export interface RequestSummarySource {
+  getObservability(range: '24h'): Promise<{ requests: RequestMetricsDto }>;
+}
 
 /**
  * ADM-06: platform KPI dashboard. Aggregates are live database queries
@@ -11,7 +19,10 @@ const KPI_CACHE_TTL_SECONDS = 5 * 60;
  * hook from F6 until lab execution ships.
  */
 export class AdminDashboardService {
-  constructor(private readonly dashboard: IAdminDashboardRepository = adminDashboardRepository) {}
+  constructor(
+    private readonly dashboard: IAdminDashboardRepository = adminDashboardRepository,
+    private readonly observability: RequestSummarySource = observabilityService,
+  ) {}
 
   async getKPIs(): Promise<AdminDashboardDto> {
     const cacheKey = cacheKeys.adminDashboard();
@@ -20,12 +31,22 @@ export class AdminDashboardService {
       return JSON.parse(cached) as AdminDashboardDto;
     }
 
-    const [kpis, recentAuditLogs] = await Promise.all([
+    const [kpis, recentAuditLogs, requests] = await Promise.all([
       this.dashboard.getKpis(),
       this.dashboard.getRecentAuditLogs(10),
+      this.observability
+        .getObservability('24h')
+        .then((obs) => obs.requests)
+        .catch((err: unknown) => {
+          logger.warn({ err }, 'Dashboard request health unavailable');
+          return null;
+        }),
     ]);
 
-    const payload: AdminDashboardDto = { kpis, recentAuditLogs };
+    const payload: AdminDashboardDto = {
+      kpis: kpis.telemetry ? { ...kpis, telemetry: applyMeasuredRequestHealth(kpis.telemetry, requests) } : kpis,
+      recentAuditLogs,
+    };
     await redisClient.set(cacheKey, JSON.stringify(payload), 'EX', KPI_CACHE_TTL_SECONDS);
 
     return payload;

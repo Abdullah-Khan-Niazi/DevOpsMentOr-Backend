@@ -130,3 +130,61 @@ describe('AdminEventService.remove', () => {
     expect(deps.audit.record).not.toHaveBeenCalled();
   });
 });
+
+describe('AdminEventService schedule rules', () => {
+  const base = {
+    title: 'Workshop',
+    description: null,
+    location: null,
+    eventType: 'workshop' as const,
+    timezone: null,
+    maxAttendees: 10,
+    isFree: true,
+    price: 0,
+    bannerUrl: null,
+    isActive: true,
+  };
+
+  it('rejects an update that moves the end before the existing start', async () => {
+    const deps = makeDeps({
+      findEventById: vi.fn().mockResolvedValue(eventRow({ endTime: null })),
+    });
+    const service = new AdminEventService(deps);
+
+    await expect(
+      service.update(actor, 1, { endTime: new Date('2026-08-16T09:00:00Z') }),
+    ).rejects.toMatchObject({ statusCode: 422 });
+    expect(deps.repo.updateEvent).not.toHaveBeenCalled();
+  });
+
+  it('rejects a registration deadline after the event has started', async () => {
+    const deps = makeDeps();
+    const service = new AdminEventService(deps);
+
+    await expect(
+      service.create(actor, {
+        ...base,
+        startTime: new Date('2026-09-01T10:00:00Z'),
+        endTime: new Date('2026-09-01T12:00:00Z'),
+        registrationDeadline: new Date('2026-09-02T10:00:00Z'),
+      }),
+    ).rejects.toMatchObject({ statusCode: 422 });
+    expect(deps.repo.insertEvent).not.toHaveBeenCalled();
+  });
+
+  it('accepts a consistent schedule', async () => {
+    const deps = makeDeps({
+      insertEvent: vi.fn().mockResolvedValue(5),
+      findEventById: vi.fn().mockResolvedValue(eventRow({ eventId: 5 })),
+    });
+    const service = new AdminEventService(deps);
+
+    await service.create(actor, {
+      ...base,
+      startTime: new Date('2026-09-01T10:00:00Z'),
+      endTime: new Date('2026-09-01T12:00:00Z'),
+      registrationDeadline: new Date('2026-08-31T10:00:00Z'),
+    });
+    expect(deps.repo.insertEvent).toHaveBeenCalled();
+  });
+});

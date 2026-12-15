@@ -34,6 +34,7 @@ export interface ActivityTrendRow {
   pointsAwarded: number;
 }
 
+import { buildFunnel } from '../../admin/repositories/admin-dashboard.metrics';
 import type {
   ActivityHeatmapDayDto,
   CountryDistributionDto,
@@ -203,26 +204,37 @@ export class AnalyticsRepository implements IAnalyticsRepository {
   }
 
   async getUserFunnel(): Promise<FunnelStageDto[]> {
-    const [totalUsers, activeLearners, labUsers, certifiedUsers] = await Promise.all([
+    // Nested stages (learners >= lab users >= certified lab users), same definition as the
+    // admin dashboard funnel, so both pages report the same numbers.
+    const [totalUsers, learners, labUsers, certifiedUsers] = await Promise.all([
       db.select({ value: count() }).from(users),
-      db.select({ value: sql<number>`COUNT(DISTINCT ${userProgress.userId})` }).from(userProgress),
-      db.select({ value: sql<number>`COUNT(DISTINCT ${pwnboxInstances.userId})` }).from(pwnboxInstances),
-      db.select({ value: sql<number>`COUNT(DISTINCT ${certificates.userId})` }).from(certificates),
+      db
+        .select({ value: sql<number>`COUNT(*)` })
+        .from(users)
+        .where(
+          sql`${users.userId} IN (SELECT ${userProgress.userId} FROM ${userProgress})
+            OR ${users.userId} IN (SELECT ${pwnboxInstances.userId} FROM ${pwnboxInstances})
+            OR ${users.userId} IN (SELECT ${certificates.userId} FROM ${certificates})`,
+        ),
+      db
+        .select({ value: sql<number>`COUNT(*)` })
+        .from(users)
+        .where(sql`${users.userId} IN (SELECT ${pwnboxInstances.userId} FROM ${pwnboxInstances})`),
+      db
+        .select({ value: sql<number>`COUNT(*)` })
+        .from(users)
+        .where(
+          sql`${users.userId} IN (SELECT ${pwnboxInstances.userId} FROM ${pwnboxInstances})
+            AND ${users.userId} IN (SELECT ${certificates.userId} FROM ${certificates})`,
+        ),
     ]);
 
-    const base = Math.max(totalUsers[0]?.value ?? 0, 1);
-    const stages = [
-      { stage: 'Registered Users', count: totalUsers[0]?.value ?? 0 },
-      { stage: 'Curriculum Learners', count: activeLearners[0]?.value ?? 0 },
-      { stage: 'Lab Practitioners', count: labUsers[0]?.value ?? 0 },
-      { stage: 'Certified Graduates', count: certifiedUsers[0]?.value ?? 0 },
-    ];
-
-    return stages.map((s) => ({
-      stage: s.stage,
-      count: s.count,
-      percentage: Math.min(100, Math.round((s.count / base) * 100)),
-    }));
+    return buildFunnel({
+      registrations: Number(totalUsers[0]?.value ?? 0),
+      learners: Number(learners[0]?.value ?? 0),
+      labPractitioners: Number(labUsers[0]?.value ?? 0),
+      certified: Number(certifiedUsers[0]?.value ?? 0),
+    }).map((s) => (s.stage === 'Platform Registrations' ? { ...s, stage: 'Registered Users' } : s));
   }
 
   async getCountryDistribution(): Promise<CountryDistributionDto[]> {
@@ -388,7 +400,8 @@ export class AnalyticsRepository implements IAnalyticsRepository {
         .where(eq(pwnboxInstances.status, 'running')),
       db
         .select({
-          avgDuration: sql<number>`COALESCE(AVG(TIMESTAMPDIFF(MINUTE, ${pwnboxInstances.startedAt}, COALESCE(${pwnboxInstances.terminatedAt}, ${pwnboxInstances.expiresAt}, NOW()))), 0)`,
+          // Sessions with a missing start or an inverted end time are ignored (AVG skips NULLs).
+          avgDuration: sql<number>`COALESCE(AVG(CASE WHEN ${pwnboxInstances.startedAt} IS NOT NULL AND COALESCE(${pwnboxInstances.terminatedAt}, ${pwnboxInstances.expiresAt}, NOW()) >= ${pwnboxInstances.startedAt} THEN TIMESTAMPDIFF(MINUTE, ${pwnboxInstances.startedAt}, COALESCE(${pwnboxInstances.terminatedAt}, ${pwnboxInstances.expiresAt}, NOW())) END), 0)`,
         })
         .from(pwnboxInstances),
       db.select({ value: count() }).from(pwnboxInstances),
@@ -415,7 +428,7 @@ export class AnalyticsRepository implements IAnalyticsRepository {
       consumedRamGb: consumption.consumedRamGb,
       consumedCpuCores: consumption.consumedCpuCores,
       consumedCpuPercent: consumption.consumedCpuPercent,
-      avgDurationMinutes: Math.round(Number(duration[0]?.avgDuration ?? 0)),
+      avgDurationMinutes: Math.max(0, Math.round(Number(duration[0]?.avgDuration ?? 0))),
     };
   }
 }

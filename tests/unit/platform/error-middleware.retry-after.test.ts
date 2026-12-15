@@ -40,7 +40,9 @@ describe('errorMiddleware Retry-After', () => {
   it('rounds fractional seconds up and never emits a negative value', () => {
     const fractional = mockResponse();
     errorMiddleware(
-      new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, [{ code: ERROR_CODES.RATE_LIMITED, retryAfterSeconds: 1.2 }]),
+      new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, [
+        { code: ERROR_CODES.RATE_LIMITED, retryAfterSeconds: 1.2 },
+      ]),
       req,
       fractional as unknown as Response,
       next,
@@ -49,7 +51,9 @@ describe('errorMiddleware Retry-After', () => {
 
     const negative = mockResponse();
     errorMiddleware(
-      new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, [{ code: ERROR_CODES.RATE_LIMITED, retryAfterSeconds: -5 }]),
+      new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, [
+        { code: ERROR_CODES.RATE_LIMITED, retryAfterSeconds: -5 },
+      ]),
       req,
       negative as unknown as Response,
       next,
@@ -60,7 +64,9 @@ describe('errorMiddleware Retry-After', () => {
   it('does not set the header for errors without a numeric retryAfterSeconds', () => {
     for (const err of [
       new ConflictError('Locked.', [{ code: ERROR_CODES.STEP_LOCKED }]),
-      new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, [{ code: ERROR_CODES.RATE_LIMITED, retryAfterSeconds: '5' }]),
+      new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, [
+        { code: ERROR_CODES.RATE_LIMITED, retryAfterSeconds: '5' },
+      ]),
       new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS, ['plain string']),
       new AppError('x', HTTP_STATUS.TOO_MANY_REQUESTS),
     ]) {

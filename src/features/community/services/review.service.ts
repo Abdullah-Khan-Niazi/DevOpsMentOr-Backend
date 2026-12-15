@@ -82,7 +82,11 @@ export class ReviewService {
   ): Promise<ReviewDto> {
     await this.assertTargetExists(input.targetType, input.targetId);
 
-    const existing = await this.deps.repo.countUserReviews(userId, input.targetType, input.targetId);
+    const existing = await this.deps.repo.countUserReviews(
+      userId,
+      input.targetType,
+      input.targetId,
+    );
     if (existing > 0) {
       throw new ConflictError('You have already reviewed this target.');
     }
@@ -119,10 +123,7 @@ export class ReviewService {
     };
   }
 
-  private async assertTargetExists(
-    targetType: ReviewTargetType,
-    targetId: number,
-  ): Promise<void> {
+  private async assertTargetExists(targetType: ReviewTargetType, targetId: number): Promise<void> {
     const exists =
       targetType === 'course'
         ? await this.deps.repo.courseExists(targetId)

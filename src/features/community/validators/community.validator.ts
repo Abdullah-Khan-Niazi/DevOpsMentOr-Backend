@@ -53,9 +53,7 @@ export const createCommentSchema = z
   .strip();
 
 /** OPS-17: `DELETE /api/comments/:id`. */
-export const commentIdParamSchema = z
-  .object({ id: z.coerce.number().int().positive() })
-  .strip();
+export const commentIdParamSchema = z.object({ id: z.coerce.number().int().positive() }).strip();
 
 /** OPS-18: `POST /api/likes` payload. */
 export const createLikeSchema = z
@@ -124,4 +122,26 @@ export const adminReportsQuerySchema = z
 /** OPS-33/34: `PATCH /api/admin/reports/:id/(resolve|dismiss)`. */
 export const adminReportIdParamSchema = z
   .object({ id: z.coerce.number().int().positive() })
+  .strip();
+
+/** `PATCH /api/admin/reports/:id/resolve` body: optionally take the reported content down. */
+export const adminResolveReportSchema = z
+  .object({ removeContent: z.boolean().default(false) })
+  .strip();
+
+/** Appeal target: the author's own removed comment or review. */
+export const appealTargetQuerySchema = z
+  .object({
+    targetType: z.enum(['comment', 'review']),
+    targetId: z.coerce.number().int().positive(),
+  })
+  .strip();
+
+/** `POST /api/appeals` body. */
+export const createAppealSchema = z
+  .object({
+    targetType: z.enum(['comment', 'review']),
+    targetId: z.coerce.number().int().positive(),
+    message: z.string().trim().min(10).max(1000),
+  })
   .strip();

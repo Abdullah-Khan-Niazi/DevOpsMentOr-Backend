@@ -1,9 +1,13 @@
 import { AUDIT_ACTIONS } from '../../../shared/constants';
-import { NotFoundError } from '../../../shared/errors';
+import { BadRequestError, NotFoundError } from '../../../shared/errors';
+import { env } from '../../../app/config';
+import { emailService } from '../../../shared/services';
+import { findEmailTemplateDefault } from '../../notifications/email/template-defaults';
 import { emailAdapter } from '../../../features/notifications';
 import type {
   EmailTemplateDto,
   EmailTemplatePreviewDto,
+  EmailTemplateTestSendDto,
 } from '../dto/operations.dto';
 import type { IOperationsRepository } from '../repositories/operations.repository';
 import { operationsRepository } from '../repositories/operations.repository';
@@ -27,13 +31,24 @@ export interface AdminActor {
 export interface EmailTemplateServiceDeps {
   repo: Pick<
     IOperationsRepository,
-    'listEmailTemplates' | 'findEmailTemplateById' | 'updateEmailTemplate'
+    'listEmailTemplates' | 'findEmailTemplateById' | 'updateEmailTemplate' | 'findUserEmail'
   >;
   audit: Pick<AuditLogService, 'record'>;
 }
 
 function defaultDeps(): EmailTemplateServiceDeps {
   return { repo: operationsRepository, audit: auditLogService };
+}
+
+function meta(
+  templateKey: string,
+): Pick<EmailTemplateDto, 'critical' | 'requiredPlaceholders' | 'trigger'> {
+  const def = findEmailTemplateDefault(templateKey);
+  return {
+    critical: def?.critical ?? false,
+    requiredPlaceholders: def?.required ?? [],
+    trigger: def?.trigger ?? null,
+  };
 }
 
 function toDto(row: {
@@ -57,6 +72,7 @@ function toDto(row: {
     placeholders: row.placeholders,
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
+    ...meta(row.templateKey),
   };
 }
 
@@ -80,6 +96,21 @@ export class EmailTemplateService {
       throw new NotFoundError('Email template not found.');
     }
 
+    const def = findEmailTemplateDefault(existing.templateKey);
+    if (def?.critical && patch.isActive === false) {
+      throw new BadRequestError(
+        `"${existing.name}" is needed for sign-in and invitations and cannot be switched off.`,
+      );
+    }
+    if (patch.bodyHtml !== undefined && def) {
+      const missing = def.required.filter((token) => !patch.bodyHtml?.includes(token));
+      if (missing.length > 0) {
+        throw new BadRequestError(
+          `The HTML body must keep ${missing.join(', ')}; without it the email cannot do its job.`,
+        );
+      }
+    }
+
     await this.deps.repo.updateEmailTemplate(templateId, patch);
 
     await this.deps.audit.record({
@@ -87,7 +118,10 @@ export class EmailTemplateService {
       action: AUDIT_ACTIONS.UPDATE_EMAIL_TEMPLATE,
       targetType: 'email_template',
       targetId: templateId,
-      changes: { before: { subject: existing.subject }, after: { subject: patch.subject ?? existing.subject } },
+      changes: {
+        before: { subject: existing.subject },
+        after: { subject: patch.subject ?? existing.subject },
+      },
       ipAddress: actor.ipAddress,
       userAgent: actor.userAgent,
     });
@@ -100,7 +134,10 @@ export class EmailTemplateService {
   }
 
   /** OPS-37: render a template with sample placeholder values. */
-  async preview(templateId: number): Promise<EmailTemplatePreviewDto> {
+  async preview(
+    templateId: number,
+    draft: { subject?: string; bodyHtml?: string; bodyText?: string | null } = {},
+  ): Promise<EmailTemplatePreviewDto> {
     const template = await this.deps.repo.findEmailTemplateById(templateId);
     if (!template) {
       throw new NotFoundError('Email template not found.');
@@ -116,6 +153,7 @@ export class EmailTemplateService {
       eventTitle: 'Sample Webinar',
       announcementTitle: 'Sample Announcement',
     };
+    Object.assign(samples, findEmailTemplateDefault(template.templateKey)?.samples ?? {});
     for (const key of template.placeholders ?? []) {
       const name = key.replace(/[{}]/g, '');
       if (!(name in samples)) {
@@ -125,9 +163,9 @@ export class EmailTemplateService {
 
     const rendered = emailAdapter.render(
       {
-        subject: template.subject,
-        bodyHtml: template.bodyHtml,
-        bodyText: template.bodyText,
+        subject: draft.subject ?? template.subject,
+        bodyHtml: draft.bodyHtml ?? template.bodyHtml,
+        bodyText: draft.bodyText === undefined ? template.bodyText : draft.bodyText,
       },
       samples,
     );
@@ -137,6 +175,26 @@ export class EmailTemplateService {
       subject: rendered.subject,
       bodyHtml: rendered.html,
       bodyText: rendered.text,
+    };
+  }
+
+  /** Sends the rendered sample to the acting admin's own address, so the real inbox look can be checked. */
+  async testSend(actor: AdminActor, templateId: number): Promise<EmailTemplateTestSendDto> {
+    const preview = await this.preview(templateId);
+    const recipient = await this.deps.repo.findUserEmail(actor.userId);
+    if (!recipient) {
+      throw new NotFoundError('Your account has no email address.');
+    }
+    await emailService.sendEmail(
+      recipient,
+      `[Test] ${preview.subject}`,
+      preview.bodyHtml,
+      preview.bodyText,
+    );
+    return {
+      templateId,
+      sentTo: recipient,
+      delivered: Boolean(env.SMTP_HOST || env.GOOGLE_MAIL_REFRESH_TOKEN),
     };
   }
 }

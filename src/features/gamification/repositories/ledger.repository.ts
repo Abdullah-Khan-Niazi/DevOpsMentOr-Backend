@@ -52,7 +52,7 @@ export class LedgerRepository {
     return rows.length > 0;
   }
 
-  /** Running balance = `points_balance_after` of the LATEST row (D1), 0 when none. */
+  /** Running balance = `points_balance_after` of the LATEST row (D1), 0 when none (floored at 0 for legacy negative rows). */
   async latestBalance(tx: Tx, userId: number): Promise<number> {
     const rows = await tx
       .select({ balance: pointsHistory.pointsBalanceAfter })
@@ -60,7 +60,7 @@ export class LedgerRepository {
       .where(eq(pointsHistory.userId, userId))
       .orderBy(desc(pointsHistory.historyId))
       .limit(1);
-    return rows[0]?.balance ?? 0;
+    return Math.max(0, rows[0]?.balance ?? 0);
   }
 
   async insert(tx: Tx, row: LedgerInsert): Promise<number> {

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadSeededPlans } from '../../helpers/plan-catalog';
 import { ForbiddenError } from '../../../src/shared/errors';
 import { EntitlementService, type EntitlementServiceDeps } from '../../../src/features/labs/services/EntitlementService';
 
@@ -21,6 +22,8 @@ const mockedBillingEntitlement = billingEntitlementService as unknown as {
   getUserPlanType: ReturnType<typeof vi.fn>;
   assertLabAccess: ReturnType<typeof vi.fn>;
 };
+
+beforeAll(loadSeededPlans);
 
 describe('EntitlementService', () => {
   beforeEach(() => {

@@ -1,3 +1,4 @@
+import { MOCK_GUI_PORTS } from '../../content/services/lab-mock-gui-ports';
 import { and, asc, eq, inArray, max, ne, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '../../../app/database';
@@ -39,7 +40,7 @@ import { containerOrchestrationAdapter } from '../adapters/container-orchestrati
 import type { LabService } from './LabService';
 import { labService } from './LabService';
 import type { LabCheckService } from './LabCheckService';
-import { labCheckService } from './LabCheckService';
+import { labCheckService, labCompletionBonus } from './LabCheckService';
 import type { LabRow, LabsRepository } from '../repositories/labs.repository';
 import { labsRepository } from '../repositories/labs.repository';
 import {
@@ -72,6 +73,7 @@ export interface AdminLabServiceDeps {
     | 'findImageById'
     | 'findWalkthroughMd'
     | 'updateInstanceStatus'
+    | 'getPointsMultiplier'
   >;
   orchestration: Pick<ContainerOrchestrationAdapter, 'terminateInstance'>;
   checks: Pick<LabCheckService, 'evaluate' | 'runSetup'>;
@@ -232,16 +234,22 @@ export class AdminLabService {
 
   async getLab(labId: number): Promise<AdminLabDetailDto> {
     const row = await this.requireLab(labId);
-    const [stored, usage, walkthroughMd] = await Promise.all([
+    const [stored, usage, walkthroughMd, pointsMultiplier] = await Promise.all([
       this.loadStoredSpec(labId),
       this.deps.repo.countLabUsage(labId),
       this.deps.repo.findWalkthroughMd(labId),
+      this.deps.repo.getPointsMultiplier(labId),
     ]);
     return {
       ...this.toAdminLabDto(row, stored, usage),
       spec: stored.spec ? toStoredSpec(stored.spec) : null,
       specIssues: stored.issues,
       walkthroughMd,
+      scoring: {
+        pointsMultiplier,
+        completionBonusBase: stored.spec ? stored.spec.completionBonus : null,
+        completionBonusScaled: stored.spec ? labCompletionBonus(stored.spec, pointsMultiplier) : null,
+      },
     };
   }
 
@@ -273,7 +281,10 @@ export class AdminLabService {
     const liveInstances = await this.assertConfirmedIfLive(labId, confirm);
     const previous = await this.loadStoredSpec(labId);
     const removedWarnings = await this.removedStepWarnings(labId, previous.spec, spec);
-    const warnings = [...removedWarnings, ...lintLabSpec(spec)];
+    const warnings = [
+      ...removedWarnings,
+      ...lintLabSpec(spec, await this.imagePortsFor(spec, lab.imageId)),
+    ];
 
     await this.upsertProLabRow(db, {
       labId,
@@ -443,7 +454,10 @@ export class AdminLabService {
     let warnings: string[] = [];
     if (spec !== undefined) {
       const previous = await this.loadStoredSpec(labId);
-      warnings = [...(await this.removedStepWarnings(labId, previous.spec, spec)), ...lintLabSpec(spec)];
+      warnings = [
+        ...(await this.removedStepWarnings(labId, previous.spec, spec)),
+        ...lintLabSpec(spec, await this.imagePortsFor(spec, input.imageId !== undefined ? input.imageId : before.imageId)),
+      ];
     }
 
     await this.runLabWrite(async (tx) => {
@@ -1058,6 +1072,18 @@ export class AdminLabService {
       throw liveInstancesConflict(activeInstances);
     }
     return activeInstances;
+  }
+
+  /** Exposed ports of the lab image, read only when the spec names a service port (for the lint warning). */
+  private async imagePortsFor(spec: LabSpecV3, imageId: number | null | undefined): Promise<number[] | undefined> {
+    const namesPort =
+      spec.surface?.servicePort !== undefined ||
+      spec.tasks.some((task) => task.steps.some((step) => step.servicePort !== undefined));
+    if (!namesPort || imageId === null || imageId === undefined) {
+      return undefined;
+    }
+    const image = await this.deps.repo.findImageById(imageId);
+    return image ? [...image.exposedPorts.map((entry) => entry.port), ...MOCK_GUI_PORTS.map((entry) => entry.port)] : undefined;
   }
 
   private async assertImageExists(imageId: number | null | undefined): Promise<void> {

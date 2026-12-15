@@ -104,11 +104,17 @@ export class AwardService {
       };
     }
 
-    const previous = await ledger.latestBalance(tx, input.userId);
-    const balance = previous + input.points;
+    // The balance never drops below zero: a penalty that exceeds the balance
+    // only removes what is left. The ledger records the EFFECTIVE change (it
+    // may be 0 for a fully absorbed penalty; the row is still written so its
+    // idempotency key keeps the penalty from being re-applied later). A
+    // legacy negative balance is treated as 0 for the next write.
+    const previous = Math.max(0, await ledger.latestBalance(tx, input.userId));
+    const balance = Math.max(0, previous + input.points);
+    const effectiveChange = balance - previous;
     const historyId = await ledger.insert(tx, {
       userId: input.userId,
-      pointsChange: input.points,
+      pointsChange: effectiveChange,
       pointsBalanceAfter: balance,
       sourceType: input.sourceType,
       sourceId: input.sourceId,
@@ -118,7 +124,7 @@ export class AwardService {
     return {
       applied: true,
       historyId,
-      pointsChange: input.points,
+      pointsChange: effectiveChange,
       balance,
     };
   }

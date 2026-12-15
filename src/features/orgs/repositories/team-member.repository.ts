@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, like, ne, or } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, like, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../../app/database';
 import { organizations, teamMembers, teams, users } from '../../../app/database/schema';
 import { getSkipTake } from '../../../shared/utils';
@@ -110,10 +110,10 @@ export class TeamMemberRepository implements ITeamMemberRepository {
     return [...new Set(rows.map((row) => row.userId))];
   }
 
-  /** ORG-06 stats: total active students enrolled in an org's classes. */
+  /** ORG-06 stats: distinct active students enrolled in an org's classes (one student in two classes counts once). */
   async countStudentsByOrg(orgId: number): Promise<number> {
     const rows = await db
-      .select({ value: count() })
+      .select({ value: sql<number>`COUNT(DISTINCT ${teamMembers.userId})` })
       .from(teamMembers)
       .innerJoin(teams, eq(teams.teamId, teamMembers.teamId))
       .where(and(
@@ -121,7 +121,7 @@ export class TeamMemberRepository implements ITeamMemberRepository {
         eq(teamMembers.role, 'member'),
         eq(teamMembers.isActive, true),
       ));
-    return rows[0]?.value ?? 0;
+    return Number(rows[0]?.value ?? 0);
   }
 
   async upsertProfessor(classId: number, userId: number, role: ProfessorRole): Promise<void> {

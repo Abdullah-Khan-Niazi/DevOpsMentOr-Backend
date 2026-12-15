@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { PERMISSIONS } from '../../../shared/constants';
-import { authenticate, authorizePermissions, validateRequest } from '../../../shared/middleware';
+import { authenticate, authorizePermissions, optionalAuthenticate, validateRequest } from '../../../shared/middleware';
 import { asyncHandler } from '../../../shared/utils';
 import {
   AdjustSubscriptionSchema,
@@ -16,13 +16,16 @@ import {
   OrderIdParamSchema,
   PaginatedQuerySchema,
   PaymentMethodIdParamSchema,
+  PlanTypeParamSchema,
   SubscriptionIdParamSchema,
   UpdateCouponSchema,
+  UpdatePlanSchema,
   ValidateCouponSchema,
 } from '../billing.schemas';
 import {
   adminBillingController,
 } from '../controllers/admin-billing.controller';
+import { adminPlanController } from '../controllers/admin-plan.controller';
 import {
   adminCouponController,
 } from '../controllers/admin-coupon.controller';
@@ -39,6 +42,7 @@ const billingRoutes = Router();
 /** ── BIL-01..05 learner subscription + coupon endpoints ─────────────── */
 billingRoutes.get(
   '/plans',
+  optionalAuthenticate,
   asyncHandler((req, res) => subscriptionController.getCatalog(req, res)),
 );
 
@@ -220,6 +224,31 @@ billingRoutes.patch(
   validateRequest(CouponIdParamSchema, 'params'),
   validateRequest(UpdateCouponSchema, 'body'),
   asyncHandler((req, res) => adminCouponController.update(req, res)),
+);
+
+billingRoutes.delete(
+  '/admin/coupons/:id',
+  authenticate,
+  authorizePermissions(PERMISSIONS.PLATFORM_BILLING_MANAGE),
+  validateRequest(CouponIdParamSchema, 'params'),
+  asyncHandler((req, res) => adminCouponController.remove(req, res)),
+);
+
+/** ── Platform-admin plan catalog (no create or delete: a tier is hidden or switched off) ── */
+billingRoutes.get(
+  '/admin/plans',
+  authenticate,
+  authorizePermissions(PERMISSIONS.PLATFORM_BILLING_MANAGE),
+  asyncHandler((req, res) => adminPlanController.list(req, res)),
+);
+
+billingRoutes.patch(
+  '/admin/plans/:planType',
+  authenticate,
+  authorizePermissions(PERMISSIONS.PLATFORM_BILLING_MANAGE),
+  validateRequest(PlanTypeParamSchema, 'params'),
+  validateRequest(UpdatePlanSchema, 'body'),
+  asyncHandler((req, res) => adminPlanController.update(req, res)),
 );
 
 export { billingRoutes };

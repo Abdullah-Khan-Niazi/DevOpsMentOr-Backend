@@ -95,6 +95,8 @@ const envSchema = z.object({
 
   AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
   AUTH_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
+  /** Per-refresh-token budget for POST /auth/refresh (silent background call). */
+  REFRESH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(120),
 
   TOTP_ISSUER: z.string().min(1).default('DevOpsMentOr'),
   TWO_FACTOR_ENCRYPTION_KEY: z

@@ -56,7 +56,7 @@ export class PointsService {
         return {
           historyId: row.historyId,
           pointsChange: row.pointsChange,
-          pointsBalanceAfter: row.pointsBalanceAfter,
+          pointsBalanceAfter: Math.max(0, row.pointsBalanceAfter),
           sourceType: row.sourceType as PointsSourceType,
           sourceId: row.sourceId,
           kind: parsed.kind,

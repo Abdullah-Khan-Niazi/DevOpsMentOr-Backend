@@ -19,7 +19,8 @@ dashboardRoutes.use(authenticate);
  */
 dashboardRoutes.get(
   '/summary',
-  authorizePermissions(PERMISSIONS.DASHBOARD_READ),
+  // Platform-wide user/role totals: platform administrators only (no consumer in the learner UI).
+  authorizePermissions(PERMISSIONS.PLATFORM_ADMIN_ACCESS),
   asyncHandler((req, res) => dashboardController.getSummary(req, res)),
 );
 

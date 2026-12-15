@@ -76,6 +76,11 @@ export const updateAnnouncementSchema = z
   })
   .strip();
 
+/** OPS-23: optional body of `PATCH /api/admin/announcements/:id/publish`. */
+export const publishAnnouncementSchema = z
+  .object({ sendEmail: z.boolean().default(false) })
+  .strip();
+
 /** OPS-23: `PATCH /api/admin/announcements/:id/publish` route param. */
 /**
  * Admin announcement list. Without `page` the endpoint keeps its legacy full-array response;

@@ -1054,6 +1054,7 @@ describe('ClassService', () => {
         'student@acme.edu',
         expect.stringContaining('/enroll/accept?token='),
         expect.any(String),
+        expect.objectContaining({ roleLabel: expect.any(String) }),
       );
     });
   });

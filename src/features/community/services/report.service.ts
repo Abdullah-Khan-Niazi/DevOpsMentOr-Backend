@@ -42,6 +42,9 @@ export class ReportService {
       description: string | null;
     },
   ): Promise<ReportDto> {
+    if (input.reportReason.trim().toLowerCase() === 'appeal') {
+      throw new BadRequestError('Choose one of the report reasons.');
+    }
     await this.assertTargetExists(input.targetType, input.targetId);
 
     if (input.targetType === 'user') {
@@ -81,10 +84,7 @@ export class ReportService {
     };
   }
 
-  private async assertTargetExists(
-    targetType: ReportTargetType,
-    targetId: number,
-  ): Promise<void> {
+  private async assertTargetExists(targetType: ReportTargetType, targetId: number): Promise<void> {
     let exists = false;
     switch (targetType) {
       case 'user':
