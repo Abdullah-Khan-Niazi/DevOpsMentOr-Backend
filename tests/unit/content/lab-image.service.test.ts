@@ -4,7 +4,7 @@ import {
   type EngineLabImage,
   type LabImageServiceDeps,
 } from '../../../src/features/content/services/lab-image.service';
-import type { LabImageRepository, LabImageRow } from '../../../src/features/content/repositories/lab-image.repository';
+import type { LabImageRow } from '../../../src/features/content/repositories/lab-image.repository';
 
 type Fn = ReturnType<typeof vi.fn>;
 

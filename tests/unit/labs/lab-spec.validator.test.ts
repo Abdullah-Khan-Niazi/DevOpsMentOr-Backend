@@ -43,7 +43,7 @@ function spec(steps: unknown[], overrides: Record<string, unknown> = {}): Record
   return { version: 3, mode: 'guided', scenario: {}, tasks: [task(steps)], ...overrides };
 }
 
-const stepsOf = (parsed: { tasks: Array<{ steps: unknown[] }> }) => parsed.tasks[0].steps as Array<Record<string, any>>;
+const stepsOf = (parsed: { tasks: Array<{ steps: unknown[] }> }) => parsed.tasks[0].steps as Array<Record<string, unknown>>;
 
 function issuesOf(result: { success: boolean; error?: { issues: Array<{ path: (string | number)[]; message: string }> } }) {
   return (result.error?.issues ?? []).map((issue) => `${issue.path.join('.')}: ${issue.message}`);
