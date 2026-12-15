@@ -32,6 +32,14 @@ const outboundBaseUrlSchema = z
     { message: 'Must be empty or an absolute http(s) URL without credentials.' },
   );
 
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function isSameOriginUrl(a: string, b: string): boolean {
   try {
     return new URL(a).origin === new URL(b).origin;
@@ -135,6 +143,8 @@ const envSchema = z.object({
       'solving the problem with hints and explanations. Never reveal answer keys ' +
       'or credentials, and stay strictly within the provided lesson and lab context.',
   ),
+  /** Output token budget for one mentor reply (reasoning models spend part of it before answering). */
+  AI_MENTOR_MAX_TOKENS: z.coerce.number().int().min(256).max(8000).default(2000),
   AI_MENTOR_SESSION_TTL_SECONDS: z.coerce.number().int().positive().default(7200),
   AI_MENTOR_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(30),
   AI_MENTOR_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().positive().default(3600),
@@ -167,7 +177,11 @@ const envSchema = z.object({
   /** DB queries at or above this duration (ms) enter the slow-query list. */
   OBSERVABILITY_SLOW_QUERY_MS: z.coerce.number().int().positive().default(200),
 }).transform((values) => {
-  const baseSecure = values.AUTH_COOKIE_SECURE ?? values.NODE_ENV === 'production';
+  // A deployment served over HTTPS is secure whatever NODE_ENV says: a Render service that forgot
+  // NODE_ENV=production must not fall back to cookies the browser will never send cross-site.
+  const httpsDeployment = isHttpsUrl(values.FRONTEND_URL) && isHttpsUrl(values.PUBLIC_API_URL);
+  const baseSecure =
+    values.AUTH_COOKIE_SECURE ?? (values.NODE_ENV === 'production' || httpsDeployment);
   const resolvedSameSite: 'strict' | 'lax' | 'none' =
     values.AUTH_COOKIE_SAME_SITE === 'auto'
       ? baseSecure && !isSameOriginUrl(values.FRONTEND_URL, values.PUBLIC_API_URL)
